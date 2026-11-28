@@ -1,0 +1,37 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Barwatch",
+  "version": "0.1.0",
+  "identifier": "io.github.ollama123.barwatch",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "category": "Utility",
+    "shortDescription": "Hide menu bar icons, watch your network, monitor your Mac.",
+    "longDescription": "Barwatch merges the ideas of Dimble (a calm menu bar), PingBar (network and DNS monitoring) and Stats (system monitor) into one tiny Rust/Tauri menu bar app. No window is kept open: the UI is created on demand and freed when closed.",
+    "copyright": "Copyright (c) Barwatch contributors. GPL-3.0-or-later.",
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../LICENSE",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}

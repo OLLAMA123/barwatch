@@ -1,0 +1,321 @@
+//! On-demand helpers: traceroute, speed test, per-process network and energy, SMART status,
+//! Wi-Fi power, update check, keep-awake. Each one shells out to a system tool (no extra
+//! dependencies, no resident code) and only runs when you ask for it.
+
+use crate::settings::normalize_host;
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io::Read,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// GitHub repository the update check looks at.
+pub const REPO: &str = "OLLAMA123/barwatch";
+
+/// Runs a command with a hard timeout and returns its stdout. A command that overruns is
+/// killed and whatever it printed so far is returned.
+pub fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Option<String> {
+    let mut child = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() > Duration::from_secs(secs) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return None,
+        }
+    }
+    reader.join().ok()
+}
+
+// ---------------------------------------------------------------- traceroute
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Hop {
+    pub n: u32,
+    pub ip: Option<String>,
+    pub ms: Option<f32>,
+}
+
+pub fn parse_traceroute(text: &str) -> Vec<Hop> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let n: u32 = it.next()?.parse().ok()?;
+            let ip = it.next().filter(|s| *s != "*").map(str::to_string);
+            let ms = it.next().and_then(|v| v.parse().ok());
+            Some(Hop { n, ip, ms })
+        })
+        .collect()
+}
+
+pub fn traceroute(host: &str) -> Result<Vec<Hop>, String> {
+    let host = normalize_host(host).ok_or("enter a host name or IP address")?;
+    let out =
+        run_timeout("/usr/sbin/traceroute", &["-n", "-q", "1", "-w", "1", "-m", "24", &host], 45).ok_or("traceroute is not available")?;
+    let hops = parse_traceroute(&out);
+    if hops.is_empty() {
+        Err("no route found".into())
+    } else {
+        Ok(hops)
+    }
+}
+
+// ---------------------------------------------------------------- speed test (Apple networkQuality)
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Speed {
+    pub down_mbps: f64,
+    pub up_mbps: f64,
+    /// Apple's "responsiveness" score, round trips per minute (higher is better).
+    pub rpm: Option<u32>,
+    pub rtt_ms: Option<f64>,
+}
+
+pub fn parse_speed(json: &str) -> Option<Speed> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let num = |k: &str| v.get(k).and_then(Value::as_f64);
+    Some(Speed {
+        down_mbps: num("dl_throughput")? / 1e6,
+        up_mbps: num("ul_throughput").unwrap_or(0.0) / 1e6,
+        rpm: num("responsiveness").map(|r| r as u32),
+        rtt_ms: num("base_rtt"),
+    })
+}
+
+pub fn speed_test() -> Result<Speed, String> {
+    let out = run_timeout("/usr/bin/networkQuality", &["-c"], 120).ok_or("networkQuality is not available (needs macOS 12+)")?;
+    parse_speed(&out).ok_or_else(|| "the speed test did not finish".to_string())
+}
+
+// ---------------------------------------------------------------- per-process network and energy
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct NetProc {
+    pub name: String,
+    pub pid: u32,
+    /// Bytes per second since the previous sample (in + out).
+    pub bps: f64,
+}
+
+fn parse_nettop_block(block: &[&str]) -> HashMap<String, (u64, u64)> {
+    block
+        .iter()
+        .filter_map(|l| {
+            let mut f = l.split(',');
+            let name = f.next()?.to_string();
+            let (i, o) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+            Some((name, (i, o)))
+        })
+        .collect()
+}
+
+/// `nettop -x -L 2 -s 1` prints two cumulative samples, each starting with a header line.
+pub fn parse_nettop(text: &str, secs: f64) -> Vec<NetProc> {
+    let lines: Vec<&str> = text.lines().collect();
+    let heads: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with(",bytes_in")).map(|(i, _)| i).collect();
+    if heads.len() < 2 {
+        return vec![];
+    }
+    let (a, b) = (heads[heads.len() - 2], heads[heads.len() - 1]);
+    let prev = parse_nettop_block(&lines[a + 1..b]);
+    let cur = parse_nettop_block(&lines[b + 1..]);
+    let mut out: Vec<NetProc> = cur
+        .iter()
+        .filter_map(|(k, (i, o))| {
+            let (pi, po) = prev.get(k).copied().unwrap_or((*i, *o));
+            let bytes = i.saturating_sub(pi) + o.saturating_sub(po);
+            let (name, pid) = k.rsplit_once('.')?;
+            let pid: u32 = pid.parse().ok()?;
+            (bytes > 0).then(|| NetProc { name: name.to_string(), pid, bps: bytes as f64 / secs.max(0.1) })
+        })
+        .collect();
+    out.sort_by(|a, b| b.bps.total_cmp(&a.bps));
+    out.truncate(6);
+    out
+}
+
+pub fn top_net() -> Vec<NetProc> {
+    run_timeout("/usr/bin/nettop", &["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in,bytes_out"], 8)
+        .map(|t| parse_nettop(&t, 1.0))
+        .unwrap_or_default()
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EnergyProc {
+    pub name: String,
+    pub pid: u32,
+    /// Apple's energy impact score (`top -o power`).
+    pub power: f32,
+}
+
+pub fn parse_top_power(text: &str) -> Vec<EnergyProc> {
+    // Use the last sample: the first one has no deltas yet.
+    let Some(start) = text.rfind("PID") else { return vec![] };
+    text[start..]
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let (pid, power) = (f.first()?.parse().ok()?, f.last()?.parse().ok()?);
+            (f.len() >= 3).then(|| EnergyProc { pid, name: f[1..f.len() - 1].join(" "), power })
+        })
+        .collect()
+}
+
+pub fn top_energy() -> Vec<EnergyProc> {
+    run_timeout("/usr/bin/top", &["-l", "2", "-n", "6", "-o", "power", "-stats", "pid,command,power"], 15)
+        .map(|t| parse_top_power(&t))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- disk health, Wi-Fi power, updates
+
+/// `Verified` / `Failing` / `Not Supported` from `diskutil info`.
+pub fn smart_status() -> Option<String> {
+    let plist = run_timeout("/usr/sbin/diskutil", &["info", "-plist", "/"], 10)?;
+    let i = plist.find("<key>SMARTStatus</key>")?;
+    let rest = &plist[i..];
+    let (a, b) = (rest.find("<string>")? + 8, rest.find("</string>")?);
+    (a < b).then(|| rest[a..b].to_string())
+}
+
+/// Device (`en0`) of the Wi-Fi hardware port.
+pub fn parse_wifi_device(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        if l.trim() == "Hardware Port: Wi-Fi" {
+            return lines.next()?.trim().strip_prefix("Device:").map(|d| d.trim().to_string());
+        }
+    }
+    None
+}
+
+pub fn wifi_power(on: bool) -> Result<(), String> {
+    let ports = run_timeout("/usr/sbin/networksetup", &["-listallhardwareports"], 5).ok_or("networksetup is not available")?;
+    let dev = parse_wifi_device(&ports).ok_or("no Wi-Fi interface found")?;
+    let ok = Command::new("/usr/sbin/networksetup")
+        .args(["-setairportpower", &dev, if on { "on" } else { "off" }])
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok {
+        Ok(())
+    } else {
+        Err("could not switch Wi-Fi".into())
+    }
+}
+
+/// `1.2.10` > `1.2.9`; a leading `v` and trailing `-beta` are ignored.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    let nums = |s: &str| -> Vec<u64> {
+        s.trim_start_matches('v').split(['-', '+']).next().unwrap_or("").split('.').filter_map(|p| p.parse().ok()).collect()
+    };
+    nums(latest) > nums(current)
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Update {
+    pub latest: String,
+    pub url: String,
+    pub newer: bool,
+}
+
+pub fn check_update(current: &str) -> Result<Update, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let body = run_timeout("/usr/bin/curl", &["-fsSL", "-m", "8", "-H", "Accept: application/vnd.github+json", &url], 12)
+        .filter(|b| !b.is_empty())
+        .ok_or("no public release found (or offline)")?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().ok_or("unexpected reply from GitHub")?.to_string();
+    Ok(Update { newer: is_newer(&tag, current), url: v["html_url"].as_str().unwrap_or("").to_string(), latest: tag })
+}
+
+// ---------------------------------------------------------------- keep awake
+
+/// Prevents idle and display sleep for as long as the returned child lives. `-w` makes
+/// `caffeinate` exit on its own when this process does.
+pub fn keep_awake() -> std::io::Result<Child> {
+    Command::new("/usr/bin/caffeinate")
+        .args(["-di", "-w", &std::process::id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traceroute_lines() {
+        let t = "traceroute to 1.1.1.1 (1.1.1.1), 24 hops max, 40 byte packets\n 1  192.168.1.1  2.345 ms\n 2  *\n 3  10.0.0.1  15.5 ms\n";
+        assert_eq!(
+            parse_traceroute(t),
+            vec![
+                Hop { n: 1, ip: Some("192.168.1.1".into()), ms: Some(2.345) },
+                Hop { n: 2, ip: None, ms: None },
+                Hop { n: 3, ip: Some("10.0.0.1".into()), ms: Some(15.5) },
+            ]
+        );
+    }
+
+    #[test]
+    fn speed_json() {
+        let j = r#"{"dl_throughput": 250000000, "ul_throughput": 20000000.5, "responsiveness": 1200, "base_rtt": 18.5}"#;
+        let s = parse_speed(j).unwrap();
+        assert_eq!((s.down_mbps, s.rpm, s.rtt_ms), (250.0, Some(1200), Some(18.5)));
+        assert!(parse_speed("{}").is_none());
+        assert!(parse_speed("not json").is_none());
+    }
+
+    #[test]
+    fn nettop_deltas() {
+        let t = ",bytes_in,bytes_out,\nCurl.10,100,50,\nSafari.20,1000,0,\n,bytes_in,bytes_out,\nCurl.10,1100,550,\nSafari.20,1000,0,\nNew.30,5,5,\n";
+        let p = parse_nettop(t, 1.0);
+        assert_eq!(p[0], NetProc { name: "Curl".into(), pid: 10, bps: 1500.0 });
+        assert_eq!(p.len(), 1); // Safari moved nothing; New has no earlier sample to compare with
+        assert!(parse_nettop("garbage", 1.0).is_empty());
+    }
+
+    #[test]
+    fn top_power_table() {
+        let t = "PID    COMMAND        POWER\n1  old  1.0 \nVM: x\n\nPID    COMMAND        POWER\n87971  Roblox Player   79.3 \n618    WindowServer   31.7 \n";
+        let p = parse_top_power(t);
+        assert_eq!(p[0], EnergyProc { pid: 87971, name: "Roblox Player".into(), power: 79.3 });
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn wifi_device_and_versions() {
+        let ports = "Hardware Port: Ethernet\nDevice: en5\n\nHardware Port: Wi-Fi\nDevice: en0\nEthernet Address: aa\n";
+        assert_eq!(parse_wifi_device(ports).as_deref(), Some("en0"));
+        assert!(is_newer("v0.2.0", "0.1.9"));
+        assert!(is_newer("1.10.0", "1.9.0"));
+        assert!(!is_newer("0.1.0", "0.1.0"));
+        assert!(!is_newer("v0.1.0-beta", "0.1.0"));
+    }
+
+    #[test]
+    fn timeout_kills_slow_commands() {
+        let t0 = Instant::now();
+        let out = run_timeout("/bin/sleep", &["5"], 1);
+        assert!(out.is_some());
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert_eq!(run_timeout("/bin/echo", &["hi"], 2).as_deref().map(str::trim), Some("hi"));
+    }
+}

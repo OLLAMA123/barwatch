@@ -1,0 +1,567 @@
+//! Stats part: CPU, memory, GPU, disks, network, Wi-Fi, battery, sensors, Bluetooth, processes.
+//!
+//! Memory discipline: fixed-size ring buffers, selective sysinfo refreshes, and the heavy
+//! parts (sensors, Wi-Fi, Bluetooth, process list) are only read while the UI is open.
+
+use crate::{history, mach, wifi::Wifi};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+use sysinfo::{
+    Components, CpuRefreshKind, DiskRefreshKind, Disks, Gpus, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate,
+    RefreshKind, System,
+};
+
+#[cfg(target_os = "macos")]
+use crate::iokit;
+#[cfg(not(target_os = "macos"))]
+mod iokit {
+    pub type Battery = serde_json::Value;
+    #[derive(serde::Serialize, Clone, Default)]
+    pub struct Device;
+    pub fn battery() -> Option<Battery> {
+        None
+    }
+    pub fn bluetooth() -> Vec<Device> {
+        vec![]
+    }
+}
+
+/// Samples kept per sparkline.
+pub const HIST: usize = 90;
+
+#[derive(Default)]
+struct Ring(VecDeque<f32>);
+
+impl Ring {
+    fn push(&mut self, v: f32) {
+        if self.0.len() == HIST {
+            self.0.pop_front();
+        }
+        self.0.push_back(v);
+    }
+    fn to_vec(&self) -> Vec<f32> {
+        self.0.iter().copied().collect()
+    }
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Iface {
+    pub name: String,
+    pub ips: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Temp {
+    pub label: String,
+    pub c: f32,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Vol {
+    pub name: String,
+    pub mount: String,
+    pub used: u64,
+    pub total: u64,
+    pub removable: bool,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Snapshot {
+    pub host: String,
+    pub os: String,
+    pub uptime: u64,
+    pub cpu: f32,
+    pub cpu_user: f32,
+    pub cpu_system: f32,
+    pub cpu_idle: f32,
+    /// Busy percent per logical core. Efficiency cores come first, then performance cores.
+    pub cores: Vec<f32>,
+    pub pcores: u32,
+    pub ecores: u32,
+    pub load: [f64; 3],
+    pub cpu_hist: Vec<f32>,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub mem_app: u64,
+    pub mem_wired: u64,
+    pub mem_compressed: u64,
+    pub mem_cached: u64,
+    pub mem_free: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    /// 0 unknown, 1 normal, 2 warning, 3 critical.
+    pub mem_pressure: u8,
+    pub mem_hist: Vec<f32>,
+    pub gpu: Option<f32>,
+    pub gpu_name: Option<String>,
+    pub gpu_hist: Vec<f32>,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub disk_read: f64,
+    pub disk_write: f64,
+    pub disks: Vec<Vol>,
+    pub net_down: f64,
+    pub net_up: f64,
+    pub down_hist: Vec<f32>,
+    pub up_hist: Vec<f32>,
+    pub session_down: u64,
+    pub session_up: u64,
+    pub today_down: u64,
+    pub today_up: u64,
+    pub ifaces: Vec<Iface>,
+    pub wifi: Option<Wifi>,
+    pub battery: Option<iokit::Battery>,
+    pub temps: Vec<Temp>,
+    pub cpu_temp: Option<f32>,
+    pub gpu_temp: Option<f32>,
+    pub bluetooth: Vec<iokit::Device>,
+}
+
+/// What the caller needs this tick. Anything not asked for is not read.
+pub struct Want {
+    pub gpu: bool,
+    pub battery: bool,
+    pub temps: bool,
+    /// UI is open: also read per-core load, interfaces, Wi-Fi, sensors and Bluetooth.
+    pub detail: bool,
+}
+
+pub struct Sampler {
+    sys: System,
+    nets: Networks,
+    disks: Disks,
+    gpus: Option<Gpus>,
+    host: String,
+    os: String,
+    last: Instant,
+    n: u64,
+    cpu_h: Ring,
+    mem_h: Ring,
+    gpu_h: Ring,
+    down_h: Ring,
+    up_h: Ring,
+    disk: (u64, u64),
+    disk_io: (f64, f64),
+    vols: Vec<Vol>,
+    ticks: Option<mach::Ticks>,
+    load: mach::CpuLoad,
+    perf: (u32, u32),
+    session: (u64, u64),
+    usage: history::Usage,
+    usage_path: PathBuf,
+    usage_saved: Instant,
+    batt: Option<iokit::Battery>,
+    temps: Vec<Temp>,
+}
+
+#[cfg(target_os = "macos")]
+fn mem_pressure() -> u8 {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: valid NUL-terminated name and a correctly sized out buffer.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&mut v as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match (r, v) {
+        (0, 1) => 1,
+        (0, 2) => 2,
+        (0, 4) => 3,
+        _ => 0,
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn mem_pressure() -> u8 {
+    0
+}
+
+/// Interfaces that carry real traffic. Summing VPN/tunnel/bridge interfaces would count
+/// the same bytes twice.
+fn counts_for_traffic(name: &str) -> bool {
+    name.starts_with("en") || name.starts_with("pdp_ip") || name.starts_with("eth") || name.starts_with("wl")
+}
+
+fn is_link_local(a: &std::net::IpAddr) -> bool {
+    match a {
+        std::net::IpAddr::V4(v) => v.is_link_local(),
+        std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn volumes(disks: &Disks) -> Vec<Vol> {
+    let mut out: Vec<Vol> = vec![];
+    for d in disks.iter() {
+        let mount = d.mount_point().to_string_lossy().into_owned();
+        // Hide the macOS system plumbing (VM, Preboot, snapshots, firmlinked duplicates of `/`).
+        let plumbing = mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data";
+        if plumbing || mount.starts_with("/private") || d.total_space() == 0 {
+            continue;
+        }
+        let name = if mount == "/System/Volumes/Data" || mount == "/" {
+            "Macintosh HD".to_string()
+        } else {
+            d.name().to_string_lossy().into_owned()
+        };
+        if out.iter().any(|v| v.name == name && v.total == d.total_space()) {
+            continue;
+        }
+        out.push(Vol {
+            name,
+            mount,
+            used: d.total_space().saturating_sub(d.available_space()),
+            total: d.total_space(),
+            removable: d.is_removable(),
+        });
+    }
+    out
+}
+
+impl Sampler {
+    pub fn new(usage_path: &Path) -> Self {
+        let kind = RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing().with_usage())
+            .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap());
+        let sys = System::new_with_specifics(kind).expect("sysinfo System");
+        let mut disks = Disks::new().expect("sysinfo Disks");
+        disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage().with_io_usage());
+        Self {
+            sys,
+            nets: Networks::new_with_refreshed_list().expect("sysinfo Networks"),
+            disks,
+            gpus: None,
+            host: System::host_name().unwrap_or_default(),
+            os: System::long_os_version().unwrap_or_default(),
+            last: Instant::now(),
+            n: 0,
+            cpu_h: Ring::default(),
+            mem_h: Ring::default(),
+            gpu_h: Ring::default(),
+            down_h: Ring::default(),
+            up_h: Ring::default(),
+            disk: (0, 0),
+            disk_io: (0.0, 0.0),
+            vols: vec![],
+            ticks: mach::cpu_ticks(),
+            load: mach::CpuLoad::default(),
+            perf: mach::perf_cores(),
+            session: (0, 0),
+            usage: history::Usage::load(usage_path),
+            usage_path: usage_path.to_path_buf(),
+            usage_saved: Instant::now(),
+            batt: None,
+            temps: vec![],
+        }
+    }
+
+    pub fn tick(&mut self, want: &Want) -> Arc<Snapshot> {
+        let dt = self.last.elapsed().as_secs_f64().max(0.05);
+        self.last = Instant::now();
+        self.n += 1;
+
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        self.nets.refresh(true);
+
+        // CPU split from the Mach tick counters (sysinfo only gives the busy total).
+        if let Some(cur) = mach::cpu_ticks() {
+            if let Some(prev) = &self.ticks {
+                if prev.len() == cur.len() {
+                    self.load = mach::load_between(prev, &cur);
+                }
+            }
+            self.ticks = Some(cur);
+        }
+
+        let (mut down, mut up) = (0u64, 0u64);
+        for (name, d) in &self.nets {
+            if counts_for_traffic(&name.to_string_lossy()) {
+                down += d.received();
+                up += d.transmitted();
+            }
+        }
+        self.session = (self.session.0 + down, self.session.1 + up);
+        self.usage.add(&history::local_date(history::unix_now()), down, up);
+        if self.usage_saved.elapsed().as_secs() >= 300 {
+            let _ = self.usage.save(&self.usage_path);
+            self.usage_saved = Instant::now();
+        }
+        let (down, up) = (down as f64 / dt, up as f64 / dt);
+
+        if want.detail || self.n % 15 == 1 {
+            self.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage().with_io_usage());
+            self.vols = volumes(&self.disks);
+            let data = self
+                .disks
+                .iter()
+                .find(|d| d.mount_point() == Path::new("/System/Volumes/Data"))
+                .or_else(|| self.disks.iter().find(|d| d.mount_point() == Path::new("/")));
+            if let Some(d) = data {
+                self.disk = (d.total_space().saturating_sub(d.available_space()), d.total_space());
+                let io = d.usage();
+                self.disk_io = (io.read_bytes as f64 / dt, io.written_bytes as f64 / dt);
+            }
+        }
+
+        let (mut gpu, mut gpu_name) = (None, None);
+        if want.gpu || want.detail {
+            if self.gpus.is_none() {
+                self.gpus = Gpus::new_with_refreshed_list().ok();
+            }
+            if let Some(g) = self.gpus.as_mut() {
+                g.refresh(false);
+                if let Some(first) = g.iter().next() {
+                    gpu = first.usage();
+                    gpu_name = first.model().map(str::to_string);
+                }
+            }
+        }
+
+        let cpu = self.sys.global_cpu_usage();
+        let mem = mach::memory();
+        let mem_total = self.sys.total_memory();
+        // Activity Monitor's "Memory Used" when the Mach numbers are available.
+        let mem_used = mem.map_or_else(|| self.sys.used_memory(), |m| m.used().min(mem_total));
+        self.cpu_h.push(cpu);
+        self.mem_h.push(100.0 * mem_used as f32 / mem_total.max(1) as f32);
+        self.down_h.push(down as f32);
+        self.up_h.push(up as f32);
+        if let Some(g) = gpu {
+            self.gpu_h.push(g);
+        }
+
+        let m = mem.unwrap_or_default();
+        let mut s = Snapshot {
+            host: self.host.clone(),
+            os: self.os.clone(),
+            cpu,
+            cpu_user: self.load.user,
+            cpu_system: self.load.system,
+            cpu_idle: self.load.idle,
+            pcores: self.perf.0,
+            ecores: self.perf.1,
+            cpu_hist: self.cpu_h.to_vec(),
+            mem_used,
+            mem_total,
+            mem_app: m.app,
+            mem_wired: m.wired,
+            mem_compressed: m.compressed,
+            mem_cached: m.cached,
+            mem_free: m.free,
+            swap_used: self.sys.used_swap(),
+            swap_total: self.sys.total_swap(),
+            mem_pressure: mem_pressure(),
+            mem_hist: self.mem_h.to_vec(),
+            gpu,
+            gpu_name,
+            gpu_hist: self.gpu_h.to_vec(),
+            disk_used: self.disk.0,
+            disk_total: self.disk.1,
+            disk_read: self.disk_io.0,
+            disk_write: self.disk_io.1,
+            net_down: down,
+            net_up: up,
+            down_hist: self.down_h.to_vec(),
+            up_hist: self.up_h.to_vec(),
+            session_down: self.session.0,
+            session_up: self.session.1,
+            today_down: self.usage.down,
+            today_up: self.usage.up,
+            ..Snapshot::default()
+        };
+
+        if want.battery || self.n % 30 == 1 || (want.detail && self.n % 3 == 1) {
+            self.batt = iokit::battery();
+        }
+        s.battery = self.batt.clone();
+        if want.temps || want.detail {
+            self.temps = read_temps();
+            (s.cpu_temp, s.gpu_temp) = summarize_temps(&self.temps);
+            s.temps = self.temps.clone();
+        }
+        if want.detail {
+            s.uptime = System::uptime().unwrap_or(0);
+            if let Ok(l) = System::load_average() {
+                s.load = [l.one, l.five, l.fifteen];
+            }
+            s.cores =
+                if self.load.cores.is_empty() { self.sys.cpus().iter().map(|c| c.usage()).collect() } else { self.load.cores.clone() };
+            s.disks = self.vols.clone();
+            s.wifi = crate::wifi::read();
+            s.ifaces = self
+                .nets
+                .iter()
+                .filter_map(|(name, d)| {
+                    let ips: Vec<String> = d
+                        .ip_networks()
+                        .iter()
+                        .map(|n| n.addr)
+                        .filter(|a| !a.is_loopback() && !is_link_local(a))
+                        .map(|a| a.to_string())
+                        .collect();
+                    (!ips.is_empty()).then(|| Iface { name: name.to_string_lossy().into_owned(), ips })
+                })
+                .collect();
+            if self.n % 5 == 1 {
+                s.bluetooth = iokit::bluetooth();
+            }
+        }
+        Arc::new(s)
+    }
+}
+
+fn read_temps() -> Vec<Temp> {
+    let Ok(c) = Components::new_with_refreshed_list() else { return vec![] };
+    let mut t: Vec<Temp> = c
+        .iter()
+        .filter_map(|c| c.temperature().map(|v| Temp { label: c.label().to_string(), c: v }))
+        .filter(|t| t.c > 0.0 && t.c < 150.0)
+        .collect();
+    t.sort_by(|a, b| a.label.cmp(&b.label));
+    t
+}
+
+/// Average of the CPU-ish and GPU-ish sensors (Apple Silicon names them `PMU tdie*`,
+/// `*ACC*`, `GPU*`; Intel Macs say `CPU`/`GPU`).
+pub fn summarize_temps(t: &[Temp]) -> (Option<f32>, Option<f32>) {
+    let avg = |pred: &dyn Fn(&str) -> bool| {
+        let v: Vec<f32> = t.iter().filter(|x| pred(&x.label.to_lowercase())).map(|x| x.c).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
+    };
+    let gpu = avg(&|l| l.contains("gpu"));
+    let cpu = avg(&|l| l.contains("cpu") || l.contains("tdie") || l.contains("pacc") || l.contains("eacc") || l.contains("soc"));
+    (cpu, gpu)
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Proc {
+    pub pid: u32,
+    pub name: String,
+    pub cpu: f32,
+    pub mem: u64,
+    /// Disk bytes per second (read + write) since the previous refresh.
+    pub io: f64,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct TopProcs {
+    pub cpu: Vec<Proc>,
+    pub mem: Vec<Proc>,
+    pub disk: Vec<Proc>,
+}
+
+/// Process table. Created on demand and dropped when the Processes tab closes: it is
+/// the only part of the app whose memory grows with the machine's workload.
+pub struct Procs {
+    sys: System,
+    last: Instant,
+}
+
+impl Procs {
+    pub fn new() -> Self {
+        Self { sys: System::new().expect("sysinfo System"), last: Instant::now() }
+    }
+
+    pub fn top(&mut self, n: usize) -> TopProcs {
+        let dt = self.last.elapsed().as_secs_f64().max(0.2);
+        self.last = Instant::now();
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage(),
+        );
+        let all: Vec<Proc> = self
+            .sys
+            .processes()
+            .iter()
+            .map(|(pid, p)| {
+                let io = p.disk_usage();
+                Proc {
+                    pid: pid.as_u32(),
+                    name: p.name().to_string_lossy().into_owned(),
+                    cpu: p.cpu_usage(),
+                    mem: p.memory(),
+                    io: (io.read_bytes + io.written_bytes) as f64 / dt,
+                }
+            })
+            .collect();
+        let top = |key: &dyn Fn(&Proc) -> f64| {
+            let mut v = all.clone();
+            v.sort_by(|a, b| key(b).total_cmp(&key(a)));
+            v.truncate(n);
+            v
+        };
+        TopProcs { cpu: top(&|p| p.cpu as f64), mem: top(&|p| p.mem as f64), disk: top(&|p| p.io) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_keeps_latest() {
+        let mut r = Ring::default();
+        (0..HIST + 10).for_each(|i| r.push(i as f32));
+        let v = r.to_vec();
+        assert_eq!(v.len(), HIST);
+        assert_eq!(v[0], 10.0);
+        assert_eq!(*v.last().unwrap(), (HIST + 9) as f32);
+    }
+
+    #[test]
+    fn traffic_interfaces() {
+        assert!(counts_for_traffic("en0"));
+        assert!(!counts_for_traffic("utun3"));
+        assert!(!counts_for_traffic("lo0"));
+        assert!(!counts_for_traffic("bridge0"));
+    }
+
+    #[test]
+    fn temperature_summary() {
+        let t = |l: &str, c| Temp { label: l.into(), c };
+        let (cpu, gpu) = summarize_temps(&[t("PMU tdie1", 50.0), t("PMU tdie2", 60.0), t("GPU MTR Temp Sensor1", 40.0), t("NAND", 30.0)]);
+        assert_eq!(cpu, Some(55.0));
+        assert_eq!(gpu, Some(40.0));
+        assert_eq!(summarize_temps(&[]), (None, None));
+    }
+
+    #[test]
+    fn sampler_smoke() {
+        let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
+        let mut s = Sampler::new(&path);
+        let want = Want { gpu: false, battery: false, temps: true, detail: true };
+        s.tick(&want);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let snap = s.tick(&want);
+        assert!(snap.mem_total > 0 && snap.mem_used <= snap.mem_total);
+        assert!(snap.cpu >= 0.0);
+        assert!(!snap.cores.is_empty());
+        assert!((snap.cpu_user + snap.cpu_system + snap.cpu_idle - 100.0).abs() < 1.0);
+        assert!(!snap.disks.is_empty(), "no volumes");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// `cargo test -- --ignored --nocapture sensors` prints what this Mac reports.
+    #[test]
+    #[ignore]
+    fn print_sensors() {
+        let t = read_temps();
+        t.iter().for_each(|x| println!("{:>28} {:.1}", x.label, x.c));
+        println!("summary: {:?}", summarize_temps(&t));
+        let w = crate::wifi::read();
+        println!("wifi: {w:?}");
+        println!("battery: {:?}", crate::iokit::battery());
+        println!("bluetooth: {:?}", crate::iokit::bluetooth());
+        println!("perf cores: {:?}", mach::perf_cores());
+    }
+}

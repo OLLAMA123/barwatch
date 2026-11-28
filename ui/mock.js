@@ -1,0 +1,66 @@
+// Demo backend for previewing the UI in a plain browser: open index.html#mock (popover)
+// or index.html#mock-settings. Never active inside the app (window.__TAURI__ exists there).
+(() => {
+  if (window.__TAURI__ || !location.hash.startsWith("#mock")) return;
+  window.__VIEW = location.hash === "#mock-settings" ? "settings" : "popover";
+  let t = 0, cpu = 22, down = 4e5, up = 6e4;
+  const H = { cpu: [], mem: [], gpu: [], down: [], up: [], p1: [], p2: [] };
+  const push = (a, v) => { a.push(v); if (a.length > 90) a.shift(); };
+  const walk = (v, lo, hi, s) => Math.min(hi, Math.max(lo, v + (Math.random() - 0.5) * s));
+  for (let i = 0; i < 90; i++) tick();
+  function tick() {
+    t++; cpu = walk(cpu, 3, 95, 18); down = walk(down, 0, 9e6, 1.6e6); up = walk(up, 0, 1.4e6, 3e5);
+    push(H.cpu, cpu); push(H.mem, walk(H.mem.at(-1) ?? 58, 50, 70, 2)); push(H.gpu, walk(H.gpu.at(-1) ?? 12, 0, 60, 14));
+    push(H.down, down); push(H.up, up);
+    push(H.p1, t % 29 === 0 ? null : walk(H.p1.at(-1) ?? 14, 9, 40, 6)); push(H.p2, walk(H.p2.at(-1) ?? 18, 12, 60, 8));
+  }
+  setInterval(tick, 1000);
+  const sum = (host, hist) => { const ok = hist.filter(v => v != null);
+    return { host, last: hist.at(-1), min: Math.min(...ok), avg: ok.reduce((a, b) => a + b, 0) / ok.length, max: Math.max(...ok),
+      jitter: 2.4, loss: 100 * (hist.length - ok.length) / hist.length, samples: hist.length, hist: [...hist] }; };
+  const GB = 1073741824;
+  let settings = { bar: ["cpu", "mem", "ping"], bar_mode: "items", bar_labels: true, bar_interval_s: 2, widgets: { cpu: "line" }, ping_hosts: ["1.1.1.1", "8.8.8.8"], ping_interval_s: 2,
+    ping_warn_ms: 200, loss_window: 50, loss_mode: "passive", active_interval_s: 30, active_burst: 5, dns_probe: true, captive_check: true, dns_auto_revert: false, public_ip: false,
+    paused: false, dock_icon: false, clocks: ["America/New_York", "Europe/Berlin", "Asia/Tokyo"],
+    alerts: { enabled: false, cpu_pct: 90, cpu_secs: 30, mem_critical: true, disk_free_pct: 10, battery_low: 20, battery_full: false, temp_c: 95, ping_ms: 0, loss_pct: 20, outage: true, captive: true, cooldown_min: 10 },
+    hide: { enabled: false, auto_rehide_s: 10, visible: ["com.apple.Safari"], always_hidden: ["com.spotify.client"], system_items: [0, 1, 2, 3, 4, 5, 6, 7, 8], hover: false, hover_delay_ms: 300, click_away: true, chevron: true, chevron_style: "chevron" } };
+  let awake = false, timer = null, hideMode = "all";
+  const api = {
+    dash: () => ({ version: "0.2.0", paused: false, awake, timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
+      outages: [{ start: Math.floor(Date.now() / 1000) - 7200, end: Math.floor(Date.now() / 1000) - 7100 }, { start: Math.floor(Date.now() / 1000) - 86400, end: Math.floor(Date.now() / 1000) - 86400 + 45 }],
+      snap: {
+      host: "MacBook-Pro", os: "macOS 27.2.1", uptime: 191000, cpu: H.cpu.at(-1), cpu_user: H.cpu.at(-1) * 0.7, cpu_system: H.cpu.at(-1) * 0.3, cpu_idle: 100 - H.cpu.at(-1),
+      cores: Array.from({ length: 14 }, () => walk(H.cpu.at(-1), 1, 99, 50)), pcores: 10, ecores: 4,
+      load: [2.31, 2.02, 1.88], cpu_hist: [...H.cpu], mem_used: 41 * GB, mem_total: 96 * GB, mem_app: 24 * GB, mem_wired: 6 * GB, mem_compressed: 11 * GB, mem_cached: 19 * GB, mem_free: 36 * GB,
+      swap_used: 1.2 * GB, swap_total: 3 * GB, mem_pressure: 1, mem_hist: [...H.mem],
+      gpu: H.gpu.at(-1), gpu_name: "Apple M3 Max", gpu_hist: [...H.gpu], gpu_temp: null, cpu_temp: 67.5, disk_used: 288 * GB, disk_total: 994 * GB, disk_read: 1.2e6, disk_write: 340e3,
+      disks: [{ name: "Macintosh HD", mount: "/", used: 288 * GB, total: 994 * GB, removable: false }, { name: "Backup SSD", mount: "/Volumes/Backup", used: 410 * GB, total: 931 * GB, removable: true }],
+      net_down: down, net_up: up, down_hist: [...H.down], up_hist: [...H.up], session_down: 3.2 * GB, session_up: 0.4 * GB, today_down: 8.9 * GB, today_up: 1.1 * GB,
+      ifaces: [{ name: "en0", ips: ["192.168.1.24", "2a02:8109::24"] }],
+      wifi: { ssid: null, rssi: -63, noise: -93, tx_rate: 288, channel: 44 },
+      battery: { percent: 83, charging: true, plugged: true, full: false, cycles: 497, health: 89.3, temp_c: null, adapter_watts: 96, watts: 38.6, minutes: 47 },
+      temps: [{ label: "PMU tdie1", c: 65.8 }, { label: "PMU tdie2", c: 68.3 }, { label: "PMU tdev1", c: 56.2 }, { label: "NAND CH0 temp", c: 43 }, { label: "gas gauge battery", c: 34 }],
+      bluetooth: [{ name: "Magic Keyboard", percent: 72 }, { name: "Magic Trackpad", percent: 15 }] },
+      ping: { targets: [sum("1.1.1.1", H.p1), sum("8.8.8.8", H.p2)],
+        dns: [{ server: "192.168.1.1", ms: 6.2, system: true }, { server: "1.1.1.1", ms: 11.4, system: false }, { server: "8.8.8.8", ms: 14.9, system: false }, { server: "9.9.9.9", ms: null, system: false }],
+        captive: { state: "ok", url: null }, public_ip: null } }),
+    settings_get: () => settings, settings_set: ({ settings: s }) => (settings = s),
+    settings_export: () => JSON.stringify(settings, null, 2), settings_import: () => settings, settings_reset: () => settings,
+    procs: () => ({ cpu: [{ pid: 412, name: "WindowServer", cpu: 18.2, mem: 6.1e8, io: 0 }, { pid: 9921, name: "Xcode", cpu: 12.7, mem: 3.4e9, io: 1e6 }, { pid: 301, name: "kernel_task", cpu: 6.4, mem: 1.1e9, io: 0 }],
+      mem: [{ pid: 9921, name: "Xcode", cpu: 12.7, mem: 3.4e9, io: 0 }, { pid: 5521, name: "Google Chrome", cpu: 3.1, mem: 2.2e9, io: 0 }, { pid: 412, name: "WindowServer", cpu: 18.2, mem: 6.1e8, io: 0 }],
+      disk: [{ pid: 9921, name: "Xcode", cpu: 12.7, mem: 3.4e9, io: 4.2e6 }, { pid: 77, name: "mds_stores", cpu: 1, mem: 1e8, io: 1.1e6 }] }),
+    procs_stop: () => null,
+    top_net: () => [{ name: "Google Chrome", pid: 5521, bps: 2.4e6 }, { name: "Dropbox", pid: 88, bps: 3.1e5 }], top_energy: () => [{ name: "Xcode", pid: 9921, power: 41.2 }, { name: "WindowServer", pid: 412, power: 12.8 }],
+    smart: () => "Verified", traceroute: ({ host }) => [{ n: 1, ip: "192.168.1.1", ms: 2.4 }, { n: 2, ip: null, ms: null }, { n: 3, ip: host, ms: 14.1 }],
+    speed_test: () => ({ down_mbps: 412, up_mbps: 38, rpm: 1840, rtt_ms: 17 }), wifi_power: () => null, update_check: () => ({ latest: "v0.2.0", url: "https://github.com/OLLAMA123/barwatch", newer: false }),
+    dns_info: () => ({ servers: ["192.168.1.1"], service: "Wi-Fi", interface: "en0", presets: ["default", "cloudflare", "google", "quad9", "114dns", "dnscrypt-proxy"] }),
+    dns_set: ({ preset }) => `DNS for Wi-Fi: ${preset}`, dns_set_custom: ({ servers }) => `DNS for Wi-Fi: ${servers}`, dns_flush: () => "DNS cache flushed",
+    hide_status: () => ({ supported: true, active: false, mode: hideMode, backend: "assessment", note: "Experimental: hides the menu bar items of apps you do not keep visible. Uses a private macOS 27 API (same approach as Dimble)." }),
+    hide_mode: ({ mode }) => { hideMode = mode; return { supported: true, active: mode !== "all", mode, backend: "assessment", note: "" }; },
+    running_apps: () => [{ id: "com.apple.systemuiserver", name: "System extras (Siri, Time Machine, VPN…)" }, { id: "com.apple.Safari", name: "Safari" }, { id: "com.tailscale.ipn.macos", name: "Tailscale" }, { id: "com.spotify.client", name: "Spotify" }],
+    awake_set: ({ on }) => (awake = on), timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
+    icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Barwatch 0.2.0\nmacOS 27.2.1",
+    autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
+  };
+  window.__TAURI__ = { core: { invoke: async (_, { cmd, args }) => (api[cmd] ? api[cmd](args || {}) : null) } };
+})();

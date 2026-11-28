@@ -1,0 +1,17 @@
+name: Bug report
+description: Something is wrong or missing in the menu bar, dashboard or settings
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: What you expected and what you saw }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: Barwatch version, placeholder: "0.1.0" }
+  - type: input
+    id: macos
+    attributes: { label: macOS version and Mac model, placeholder: "macOS 27.2.1, MacBook Pro M3" }
+  - type: textarea
+    id: diag
+    attributes: { label: Diagnostics, description: "Dashboard › Tools › Copy diagnostics, then paste here", render: text }

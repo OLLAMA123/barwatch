@@ -1,0 +1,333 @@
+//! User settings: one small JSON file, sanitized on every load and save.
+
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, io, path::Path};
+
+/// Modules that can appear in the menu bar, in the order the settings list them.
+pub const MODULES: [&str; 11] = ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer"];
+/// Widget styles a module can be drawn with. `auto` picks the module's default.
+pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
+pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct HideSettings {
+    pub enabled: bool,
+    /// Seconds before icons hide again after a reveal; 0 = never.
+    pub auto_rehide_s: u32,
+    /// Apps whose icons are always shown (Dimble's "Visible" section). Everything else is
+    /// "Hidden" and comes back on a reveal.
+    #[serde(alias = "keep_visible")]
+    pub visible: Vec<String>,
+    /// Apps that only come back on "reveal all" (Dimble's "Always Hidden" section).
+    pub always_hidden: Vec<String>,
+    /// Allowed system items while hidden, 0..=8 (macOS 27+).
+    pub system_items: Vec<i32>,
+    /// Reveal when the pointer rests in the menu bar's right part.
+    pub hover: bool,
+    pub hover_delay_ms: u32,
+    /// Hide again as soon as you click somewhere else.
+    pub click_away: bool,
+    /// Show a chevron status item that reveals and hides.
+    pub chevron: bool,
+    pub chevron_style: String,
+}
+
+impl Default for HideSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_rehide_s: 10,
+            visible: vec![],
+            always_hidden: vec![],
+            system_items: (0..=8).collect(),
+            hover: false,
+            hover_delay_ms: 300,
+            click_away: true,
+            chevron: true,
+            chevron_style: "chevron".into(),
+        }
+    }
+}
+
+/// Opt-in notifications. Every rule has its own threshold; `0` switches a rule off.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AlertSettings {
+    pub enabled: bool,
+    pub cpu_pct: u32,
+    pub cpu_secs: u32,
+    pub mem_critical: bool,
+    pub disk_free_pct: u32,
+    pub battery_low: u32,
+    pub battery_full: bool,
+    pub temp_c: u32,
+    pub ping_ms: u32,
+    pub loss_pct: u32,
+    pub outage: bool,
+    pub captive: bool,
+    pub cooldown_min: u32,
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cpu_pct: 90,
+            cpu_secs: 30,
+            mem_critical: true,
+            disk_free_pct: 10,
+            battery_low: 20,
+            battery_full: false,
+            temp_c: 95,
+            ping_ms: 0,
+            loss_pct: 20,
+            outage: true,
+            captive: true,
+            cooldown_min: 10,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub bar: Vec<String>,
+    /// `items`: one status item per module (like Stats). `single`: one combined item.
+    pub bar_mode: String,
+    pub bar_labels: bool,
+    pub bar_interval_s: u32,
+    /// Per-module widget style (see `STYLES`); missing = `auto`.
+    pub widgets: BTreeMap<String, String>,
+    pub ping_hosts: Vec<String>,
+    pub ping_interval_s: u32,
+    pub ping_warn_ms: u32,
+    pub loss_window: u32,
+    /// `passive`: loss from the regular probes. `active`: extra probe bursts (PingBar style).
+    pub loss_mode: String,
+    pub active_interval_s: u32,
+    pub active_burst: u32,
+    pub dns_probe: bool,
+    pub captive_check: bool,
+    /// Switch DNS back to the system default while a captive portal is active (asks for a
+    /// password, like any DNS change).
+    pub dns_auto_revert: bool,
+    pub public_ip: bool,
+    pub paused: bool,
+    /// Show a Dock icon (off by default, like Stats).
+    pub dock_icon: bool,
+    /// Extra IANA time zones shown in the dashboard, e.g. `Europe/Berlin`.
+    pub clocks: Vec<String>,
+    pub alerts: AlertSettings,
+    pub hide: HideSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            bar: vec!["cpu".into(), "mem".into(), "ping".into()],
+            bar_mode: "items".into(),
+            bar_labels: true,
+            bar_interval_s: 2,
+            widgets: BTreeMap::new(),
+            ping_hosts: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            ping_interval_s: 2,
+            ping_warn_ms: 200,
+            loss_window: 50,
+            loss_mode: "passive".into(),
+            active_interval_s: 30,
+            active_burst: 5,
+            dns_probe: true,
+            captive_check: true,
+            dns_auto_revert: false,
+            public_ip: false,
+            paused: false,
+            dock_icon: false,
+            clocks: vec![],
+            alerts: AlertSettings::default(),
+            hide: HideSettings::default(),
+        }
+    }
+}
+
+fn plain_host(raw: &str) -> Option<String> {
+    let mut h = raw.trim();
+    if let Some(i) = h.find("://") {
+        h = &h[i + 3..];
+    }
+    h = h.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(i) = h.rfind('@') {
+        h = &h[i + 1..];
+    }
+    if h.matches(':').count() == 1 {
+        h = h.split(':').next().unwrap_or("");
+    }
+    let h = h.trim_matches(['[', ']']);
+    let ok = !h.is_empty() && h.len() <= 253 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    ok.then(|| h.to_ascii_lowercase())
+}
+
+/// Accepts `host`, `host:port`, `scheme://host/path`, IPv4 and bare IPv6; returns the bare host.
+pub fn normalize_host(raw: &str) -> Option<String> {
+    plain_host(raw)
+}
+
+/// A ping target: a bare host (ICMP) or `tcp:host:port` (time to open a TCP connection, for
+/// hosts that drop ICMP).
+pub fn normalize_target(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    let Some(rest) = t.strip_prefix("tcp:") else { return plain_host(&t) };
+    let rest = rest.trim_start_matches('/');
+    let (host, port) = rest.rsplit_once(':')?;
+    let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
+    let host = plain_host(host).filter(|h| !h.contains(':'))?;
+    Some(format!("tcp:{host}:{port}"))
+}
+
+fn valid_bundle_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn dedupe(v: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|x| seen.insert(x.clone()));
+}
+
+impl Settings {
+    pub fn sanitize(&mut self) {
+        self.bar.retain(|m| MODULES.contains(&m.as_str()));
+        dedupe(&mut self.bar);
+        if self.bar_mode != "single" {
+            self.bar_mode = "items".into();
+        }
+        self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
+        self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
+        self.ping_interval_s = self.ping_interval_s.clamp(1, 60);
+        self.ping_warn_ms = self.ping_warn_ms.clamp(10, 5000);
+        self.loss_window = self.loss_window.clamp(10, 500);
+        if self.loss_mode != "active" {
+            self.loss_mode = "passive".into();
+        }
+        self.active_interval_s = self.active_interval_s.clamp(5, 600);
+        self.active_burst = self.active_burst.clamp(2, 20);
+        self.ping_hosts = self.ping_hosts.iter().filter_map(|h| normalize_target(h)).collect();
+        dedupe(&mut self.ping_hosts);
+        self.ping_hosts.truncate(4);
+        if self.ping_hosts.is_empty() {
+            self.ping_hosts = Settings::default().ping_hosts;
+        }
+        self.clocks.iter_mut().for_each(|z| *z = z.trim().to_string());
+        self.clocks.retain(|z| {
+            !z.is_empty() && z.len() <= 64 && z.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        });
+        dedupe(&mut self.clocks);
+        self.clocks.truncate(6);
+
+        let a = &mut self.alerts;
+        a.cpu_pct = a.cpu_pct.min(100);
+        a.cpu_secs = a.cpu_secs.clamp(5, 3600);
+        a.disk_free_pct = a.disk_free_pct.min(90);
+        a.battery_low = a.battery_low.min(90);
+        a.temp_c = if a.temp_c == 0 { 0 } else { a.temp_c.clamp(40, 120) };
+        a.ping_ms = a.ping_ms.min(5000);
+        a.loss_pct = a.loss_pct.min(100);
+        a.cooldown_min = a.cooldown_min.clamp(1, 1440);
+
+        let h = &mut self.hide;
+        h.auto_rehide_s = h.auto_rehide_s.min(3600);
+        h.hover_delay_ms = h.hover_delay_ms.clamp(100, 2000);
+        if !CHEVRON_STYLES.contains(&h.chevron_style.as_str()) {
+            h.chevron_style = "chevron".into();
+        }
+        h.system_items.retain(|i| (0..=8).contains(i));
+        h.system_items.sort_unstable();
+        h.system_items.dedup();
+        h.visible.retain(|b| valid_bundle_id(b));
+        h.always_hidden.retain(|b| valid_bundle_id(b));
+        dedupe(&mut h.visible);
+        dedupe(&mut h.always_hidden);
+        // One section per app: Visible wins over Always Hidden.
+        let visible = h.visible.clone();
+        h.always_hidden.retain(|b| !visible.contains(b));
+        h.visible.truncate(200);
+        h.always_hidden.truncate(200);
+    }
+
+    /// Missing or corrupt files fall back to defaults; a settings file must never block start-up.
+    pub fn load(path: &Path) -> Self {
+        let mut s: Settings = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        s.sanitize();
+        s
+    }
+
+    /// Atomic write (temp file + rename) so a crash cannot leave half a file.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
+        fs::rename(tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_are_normalized() {
+        assert_eq!(normalize_host("https://www.Google.com/search?q=1").as_deref(), Some("www.google.com"));
+        assert_eq!(normalize_host("1.1.1.1:53").as_deref(), Some("1.1.1.1"));
+        assert_eq!(normalize_host("2606:4700::1111").as_deref(), Some("2606:4700::1111"));
+        assert_eq!(normalize_host("[2606:4700::1111]").as_deref(), Some("2606:4700::1111"));
+        assert_eq!(normalize_host("bad host!"), None);
+        assert_eq!(normalize_host("   "), None);
+    }
+
+    #[test]
+    fn targets_may_be_tcp() {
+        assert_eq!(normalize_target("TCP://Example.com:443").as_deref(), Some("tcp:example.com:443"));
+        assert_eq!(normalize_target("tcp:1.2.3.4:22").as_deref(), Some("tcp:1.2.3.4:22"));
+        assert_eq!(normalize_target("tcp:example.com"), None); // port required
+        assert_eq!(normalize_target("tcp:example.com:0"), None);
+        assert_eq!(normalize_target("tcp:bad host:80"), None);
+        assert_eq!(normalize_target("8.8.8.8").as_deref(), Some("8.8.8.8"));
+    }
+
+    #[test]
+    fn sanitize_clamps_and_repairs() {
+        let mut s = Settings {
+            bar: vec!["cpu".into(), "bogus".into(), "cpu".into()],
+            bar_interval_s: 0,
+            ping_interval_s: 9999,
+            loss_window: 1,
+            ping_hosts: vec!["!!".into()],
+            ..Settings::default()
+        };
+        s.widgets.insert("cpu".into(), "line".into());
+        s.widgets.insert("cpu2".into(), "line".into());
+        s.widgets.insert("mem".into(), "nonsense".into());
+        s.hide.system_items = vec![-1, 3, 3, 99];
+        s.hide.visible = vec!["com.a.b".into(), "bad id".into()];
+        s.hide.always_hidden = vec!["com.a.b".into(), "com.c.d".into()];
+        s.alerts.cpu_pct = 500;
+        s.sanitize();
+        assert_eq!(s.bar, vec!["cpu"]);
+        assert_eq!((s.bar_interval_s, s.ping_interval_s, s.loss_window), (1, 60, 10));
+        assert_eq!(s.ping_hosts, Settings::default().ping_hosts);
+        assert_eq!(s.widgets.len(), 1);
+        assert_eq!(s.hide.system_items, vec![3]);
+        assert_eq!(s.hide.visible, vec!["com.a.b"]);
+        assert_eq!(s.hide.always_hidden, vec!["com.c.d"]); // visible wins
+        assert_eq!(s.alerts.cpu_pct, 100);
+    }
+
+    #[test]
+    fn partial_json_keeps_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"bar_labels":false,"unknown":1,"hide":{"keep_visible":["x.y"]}}"#).unwrap();
+        assert!(!s.bar_labels);
+        assert_eq!(s.ping_interval_s, 2);
+        assert_eq!(s.hide.visible, vec!["x.y"]); // old field name still reads
+    }
+}

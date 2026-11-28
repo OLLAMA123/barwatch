@@ -1,0 +1,1038 @@
+//! Tray process: shared state, the sampler thread, status items + native menu, the hide
+//! feature, alerts, timer, keep-awake, and the command dispatcher the UI process and the
+//! command line talk to over `rpc`.
+//!
+//! RAM model: this process never loads a web view (the UI is a separate short-lived process,
+//! see `ui`), so it stays at roughly 20 MB no matter how often the dashboard was opened.
+
+use crate::{
+    alerts, bar, dns, fmt, hide, history, mouse, ping,
+    ping::lock,
+    rpc,
+    settings::{HideSettings, Settings},
+    stats, tools, ui,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    path::PathBuf,
+    process::Child,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{
+    async_runtime::JoinHandle,
+    menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+    AppHandle, Manager, RunEvent, Wry,
+};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+
+/// Hand freed heap pages back to the OS (macOS libmalloc).
+pub fn trim_heap() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: documented libmalloc call; a null zone means all zones.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+struct MenuParts {
+    menu: Menu<Wry>,
+    /// Rows (cpu, mem, disk, net, battery, ping) with their last text.
+    rows: Mutex<Vec<(MenuItem<Wry>, String)>>,
+    pause: CheckMenuItem<Wry>,
+    hide: Option<CheckMenuItem<Wry>>,
+    awake: CheckMenuItem<Wry>,
+}
+
+pub struct AppState {
+    cfg: Mutex<Settings>,
+    cfg_path: PathBuf,
+    data_dir: PathBuf,
+    snap: Mutex<Arc<stats::Snapshot>>,
+    ping: Arc<Mutex<ping::Shared>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Number of open UI processes: the sampler reads the heavy details only while > 0.
+    pub ui_open: AtomicUsize,
+    pub closed_at: AtomicU64,
+    pub trim_in: AtomicU32,
+    pub pop_pid: Mutex<Option<u32>>,
+    pub set_pid: Mutex<Option<u32>>,
+    sampler: OnceLock<thread::Thread>,
+    pub procs: Mutex<Option<stats::Procs>>,
+    menu: OnceLock<MenuParts>,
+    pub bar: Mutex<bar::Bar>,
+    /// Bumped on every manual hide/reveal so a stale auto-rehide timer can tell it was overtaken.
+    hide_gen: AtomicU64,
+    hover_gen: AtomicU64,
+    timer: Mutex<Option<(Instant, u64)>>,
+    awake: Mutex<Option<Child>>,
+    alerts: Mutex<alerts::Engine>,
+    outages: Mutex<history::Outages>,
+    dns_applied: Mutex<Option<String>>,
+    dns_restore: Mutex<Option<String>>,
+    started: Instant,
+}
+
+impl AppState {
+    pub fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+    pub fn wake(&self) {
+        if let Some(t) = self.sampler.get() {
+            t.unpark();
+        }
+    }
+}
+
+// ------------------------------------------------------------------ menu rows
+
+fn menu_rows(cfg: &Settings, s: &stats::Snapshot, v: &ping::View) -> Vec<String> {
+    let batt = match &s.battery {
+        Some(b) => format!(
+            "Battery    {}{}",
+            fmt::pct(b.percent),
+            if b.charging {
+                " · charging"
+            } else if b.plugged {
+                " · plugged in"
+            } else {
+                ""
+            }
+        ),
+        None => "Battery    —".into(),
+    };
+    let best =
+        v.targets.iter().filter(|t| t.last.is_some()).min_by(|a, b| a.last.partial_cmp(&b.last).unwrap_or(std::cmp::Ordering::Equal));
+    let ping = match best {
+        Some(t) => format!("Ping    {} · {} · loss {:.0}%", fmt::ms(t.last.unwrap_or(0.0)), t.host, t.loss),
+        None => format!("Ping    {}", bar::ping_text(cfg, v).unwrap_or_else(|| "off".into())),
+    };
+    vec![
+        format!("CPU    {}", fmt::pct(s.cpu)),
+        format!("Memory    {} of {}", fmt::gb(s.mem_used), fmt::gb(s.mem_total)),
+        format!("Disk    {} of {}", fmt::gb(s.disk_used), fmt::gb(s.disk_total)),
+        format!("Network    ↓ {}/s   ↑ {}/s", fmt::rate(s.net_down), fmt::rate(s.net_up)),
+        batt,
+        ping,
+    ]
+}
+
+fn refresh(st: &AppState, cfg: &Settings, s: &stats::Snapshot, v: &ping::View, ctx: &bar::Ctx) {
+    bar::update(&mut lock(&st.bar), cfg, s, v, ctx);
+    if let Some(m) = st.menu.get() {
+        for ((item, last), text) in lock(&m.rows).iter_mut().zip(menu_rows(cfg, s, v)) {
+            if *last != text {
+                let _ = item.set_text(&text);
+                *last = text;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ timer, keep-awake
+
+/// (seconds left, seconds in total) while the timer runs.
+fn timer_left(st: &AppState) -> Option<(u64, u64)> {
+    let mut t = lock(&st.timer);
+    let (end, total) = (*t)?;
+    let left = end.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+    if left == 0 {
+        *t = None;
+        return None;
+    }
+    Some((left, total))
+}
+
+fn timer_start(app: &AppHandle, secs: u64) {
+    let st = app.state::<AppState>();
+    let end = Instant::now() + Duration::from_secs(secs);
+    *lock(&st.timer) = Some((end, secs));
+    st.wake();
+    let a = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        let st = a.state::<AppState>();
+        let still_ours = lock(&st.timer).is_some_and(|(e, _)| e == end);
+        if still_ours {
+            *lock(&st.timer) = None;
+            alerts::notify("Timer finished", &format!("{} minutes are up.", secs / 60));
+            st.wake();
+        }
+    });
+}
+
+fn timer_stop(st: &AppState) {
+    *lock(&st.timer) = None;
+    st.wake();
+}
+
+fn awake_on(st: &AppState) -> bool {
+    let mut a = lock(&st.awake);
+    if let Some(child) = a.as_mut() {
+        if child.try_wait().ok().flatten().is_some() {
+            *a = None;
+        }
+    }
+    a.is_some()
+}
+
+fn awake_set(app: &AppHandle, on: bool) {
+    let st = app.state::<AppState>();
+    {
+        let mut a = lock(&st.awake);
+        match (on, a.is_some()) {
+            (true, false) => *a = tools::keep_awake().ok(),
+            (false, true) => {
+                if let Some(mut c) = a.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(m) = st.menu.get() {
+        let _ = m.awake.set_checked(awake_on(&st));
+    }
+}
+
+// ------------------------------------------------------------------ sampler
+
+/// Switches DNS back to the default while a captive portal is up, and restores it afterwards.
+/// Both steps ask for the administrator password, which is why the option is off by default.
+fn dns_revert(st: &AppState, prev: &str, now: &str) {
+    let apply = |label: String| {
+        thread::spawn(move || {
+            let _ = match label.strip_prefix("custom:") {
+                Some(servers) => dns::set_custom(servers),
+                None => dns::set(&label),
+            };
+        });
+    };
+    if prev != "portal" && now == "portal" {
+        if let Some(applied) = lock(&st.dns_applied).clone().filter(|p| p != "default") {
+            *lock(&st.dns_restore) = Some(applied);
+            apply("default".into());
+        }
+    } else if prev == "portal" && now == "ok" {
+        if let Some(restore) = lock(&st.dns_restore).take() {
+            apply(restore);
+        }
+    }
+}
+
+fn spawn_sampler(app: AppHandle) {
+    let a = app.clone();
+    let handle = thread::Builder::new()
+        .name("bw-sampler".into())
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let st = a.state::<AppState>();
+            let mut sampler = stats::Sampler::new(&st.data_dir.join("usage.json"));
+            let debug = std::env::var_os("BARWATCH_DEBUG").is_some();
+            let (mut n, mut prev_captive) = (0u32, String::new());
+            loop {
+                n += 1;
+                if debug && n % 5 == 3 {
+                    eprintln!("barwatch status items:\n{}", bar::debug_rects(&lock(&st.bar)));
+                }
+                let cfg = lock(&st.cfg).clone();
+                let ui = st.ui_open.load(Relaxed) > 0;
+                let timer = timer_left(&st);
+                if cfg.paused {
+                    bar::mark_paused(&mut lock(&st.bar));
+                } else {
+                    let has = |m: &str| cfg.bar.iter().any(|b| b == m);
+                    let want = stats::Want { gpu: has("gpu"), battery: has("batt"), temps: has("temp"), detail: ui };
+                    let snap = sampler.tick(&want);
+                    *lock(&st.snap) = snap.clone();
+                    let view = lock(&st.ping).view();
+                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock_text(&cfg) };
+                    refresh(&st, &cfg, &snap, &view, &ctx);
+
+                    let now = history::unix_now();
+                    let event = {
+                        let mut o = lock(&st.outages);
+                        let e = o.observe(now, &view);
+                        if e.is_some() {
+                            let _ = o.save(&st.data_dir.join("outages.json"));
+                        }
+                        e
+                    };
+                    if cfg.alerts.enabled {
+                        for al in lock(&st.alerts).evaluate(now, &cfg.alerts, &snap, &view, event.as_ref()) {
+                            alerts::notify(&al.title, &al.body);
+                        }
+                    }
+                    if cfg.dns_auto_revert {
+                        dns_revert(&st, &prev_captive, &view.captive.state);
+                    }
+                    prev_captive = view.captive.state.clone();
+                }
+                match st.trim_in.load(Relaxed) {
+                    0 => {}
+                    1 => {
+                        st.trim_in.store(0, Relaxed);
+                        trim_heap();
+                    }
+                    k => st.trim_in.store(k - 1, Relaxed),
+                }
+                thread::park_timeout(Duration::from_secs(if ui || timer.is_some() { 1 } else { cfg.bar_interval_s as u64 }));
+            }
+        })
+        .expect("spawn sampler");
+    let _ = app.state::<AppState>().sampler.set(handle.thread().clone());
+}
+
+// ------------------------------------------------------------------ native menu
+
+fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
+    let row = |text: &str| MenuItem::with_id(app, "open", text, true, None::<&str>);
+    let head = MenuItem::with_id(app, "head", concat!("Barwatch ", env!("CARGO_PKG_VERSION")), false, None::<&str>)?;
+    let rows = vec![
+        (row("CPU")?, String::new()),
+        (row("Memory")?, String::new()),
+        (row("Disk")?, String::new()),
+        (row("Network")?, String::new()),
+        (row("Battery")?, String::new()),
+        (row("Ping")?, String::new()),
+    ];
+    let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let pause = CheckMenuItem::with_id(app, "pause", "Pause monitoring", true, cfg.paused, None::<&str>)?;
+    let awake = CheckMenuItem::with_id(app, "awake", "Keep Mac awake", true, false, None::<&str>)?;
+    let timer = Submenu::with_items(
+        app,
+        "Timer",
+        true,
+        &[
+            &MenuItem::with_id(app, "timer5", "5 minutes", true, None::<&str>)?,
+            &MenuItem::with_id(app, "timer10", "10 minutes", true, None::<&str>)?,
+            &MenuItem::with_id(app, "timer25", "25 minutes", true, None::<&str>)?,
+            &MenuItem::with_id(app, "timer_stop", "Stop timer", true, None::<&str>)?,
+        ],
+    )?;
+    let hide_items = if hide::supported() {
+        Some((
+            CheckMenuItem::with_id(app, "hide", "Hide menu bar icons    ⌥⌘,", true, hide::mode() == hide::Mode::Hidden, None::<&str>)?,
+            MenuItem::with_id(app, "reveal_all", "Reveal all icons    ⌃⌥⌘,", true, None::<&str>)?,
+        ))
+    } else {
+        None
+    };
+    let quit = MenuItem::with_id(app, "quit", "Quit Barwatch", true, Some("CmdOrCtrl+Q"))?;
+    let (s1, s2, s3) = (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
+
+    let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&head, &s1];
+    items.extend(rows.iter().map(|(r, _)| r as &dyn IsMenuItem<Wry>));
+    items.extend([&s2 as &dyn IsMenuItem<Wry>, &open, &settings]);
+    if let Some((h, r)) = &hide_items {
+        items.extend([h as &dyn IsMenuItem<Wry>, r]);
+    }
+    items.extend([&awake as &dyn IsMenuItem<Wry>, &timer, &pause, &s3, &quit]);
+    let menu = Menu::with_items(app, &items)?;
+    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake })
+}
+
+fn toggle_pause(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
+    let paused = {
+        let mut c = lock(&st.cfg);
+        c.paused = !c.paused;
+        let _ = c.save(&st.cfg_path);
+        c.paused
+    };
+    if let Some(m) = st.menu.get() {
+        let _ = m.pause.set_checked(paused);
+    }
+    st.wake();
+    paused
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+    let st = app.state::<AppState>();
+    match id {
+        "open" => ui::open(app, "popover", None),
+        "settings" => ui::open(app, "settings", None),
+        "pause" => {
+            toggle_pause(app);
+        }
+        "hide" => hide_toggle(app),
+        "reveal_all" => hide_reveal_all(app),
+        "awake" => awake_set(app, !awake_on(&st)),
+        "timer5" => timer_start(app, 300),
+        "timer10" => timer_start(app, 600),
+        "timer25" => timer_start(app, 1500),
+        "timer_stop" => timer_stop(&st),
+        "quit" => app.exit(0),
+        _ => {}
+    }
+}
+
+fn rebuild_bar(app: &AppHandle) {
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = a.state::<AppState>();
+        let cfg = lock(&st.cfg).clone();
+        if let Some(m) = st.menu.get() {
+            if let Err(e) = bar::rebuild(&a, &mut lock(&st.bar), &cfg, &m.menu) {
+                eprintln!("barwatch: menu bar items: {e}");
+            }
+        }
+        st.wake();
+    });
+}
+
+// ------------------------------------------------------------------ hide (Dimble)
+
+/// Switches the menu bar to `mode`. Main thread only.
+fn do_hide(app: &AppHandle, mode: hide::Mode, cfg: &HideSettings) -> Result<(), String> {
+    let result = hide::apply(cfg, mode);
+    let st = app.state::<AppState>();
+    if let Some(item) = st.menu.get().and_then(|m| m.hide.as_ref()) {
+        let _ = item.set_checked(hide::mode() == hide::Mode::Hidden);
+    }
+    st.wake();
+    result
+}
+
+/// Fire-and-forget version for menu, hotkey, mouse and timer callers.
+fn hide_post(app: &AppHandle, mode: hide::Mode) {
+    let cfg = lock(&app.state::<AppState>().cfg).hide.clone();
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = do_hide(&a, mode, &cfg) {
+            eprintln!("barwatch: hide: {e}");
+        }
+    });
+}
+
+/// After a reveal, hide again once the configured delay passes (unless overtaken).
+fn schedule_rehide(app: &AppHandle, gen: u64, secs: u32) {
+    if secs == 0 {
+        return;
+    }
+    let a = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs as u64)).await;
+        if a.state::<AppState>().hide_gen.load(Relaxed) == gen {
+            hide_post(&a, hide::Mode::Hidden);
+        }
+    });
+}
+
+/// Goes to `mode`; anything but `Hidden` hides again after the configured delay.
+pub fn hide_to(app: &AppHandle, mode: hide::Mode) {
+    if !hide::supported() {
+        return;
+    }
+    let st = app.state::<AppState>();
+    let secs = lock(&st.cfg).hide.auto_rehide_s;
+    let gen = st.hide_gen.fetch_add(1, Relaxed) + 1;
+    hide_post(app, mode);
+    if mode != hide::Mode::Hidden {
+        schedule_rehide(app, gen, secs);
+    }
+}
+
+/// Tells the user how to get the icons back, because Barwatch's own icons may be hidden too.
+/// Once a minute at most; never for the automatic hide after a reveal.
+fn announce_hidden() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = history::unix_now();
+    if now.saturating_sub(LAST.swap(now, Relaxed)) >= 60 {
+        alerts::notify("Menu bar icons hidden", "Press ⌥⌘, or run `barwatch reveal` to bring them back.");
+    }
+}
+
+/// Chevron click, menu item and ⌥⌘,: reveal when hidden, hide when revealed. The first use also
+/// switches the feature on.
+pub fn hide_toggle(app: &AppHandle) {
+    if !hide::supported() {
+        return;
+    }
+    let st = app.state::<AppState>();
+    let enabled = lock(&st.cfg).hide.enabled;
+    if !enabled {
+        {
+            let mut c = lock(&st.cfg);
+            c.hide.enabled = true;
+            let _ = c.save(&st.cfg_path);
+        }
+        rebuild_bar(app); // the chevron appears
+        st.hide_gen.fetch_add(1, Relaxed);
+        hide_post(app, hide::Mode::Hidden);
+        announce_hidden();
+        return;
+    }
+    let to = if hide::mode() == hide::Mode::Hidden { hide::Mode::Revealed } else { hide::Mode::Hidden };
+    if to == hide::Mode::Hidden {
+        announce_hidden();
+    }
+    hide_to(app, to);
+}
+
+/// Double-click on the chevron and ⌃⌥⌘,.
+pub fn hide_reveal_all(app: &AppHandle) {
+    if lock(&app.state::<AppState>().cfg).hide.enabled {
+        hide_to(app, hide::Mode::All);
+    }
+}
+
+fn on_mouse(app: &AppHandle, ev: mouse::Event) {
+    let st = app.state::<AppState>();
+    let cfg = lock(&st.cfg).hide.clone();
+    match ev {
+        mouse::Event::Entered if cfg.hover && hide::mode() == hide::Mode::Hidden => {
+            let gen = st.hover_gen.fetch_add(1, Relaxed) + 1;
+            let a = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(cfg.hover_delay_ms as u64)).await;
+                if a.state::<AppState>().hover_gen.load(Relaxed) == gen && hide::mode() == hide::Mode::Hidden {
+                    hide_to(&a, hide::Mode::Revealed);
+                }
+            });
+        }
+        mouse::Event::Left => {
+            st.hover_gen.fetch_add(1, Relaxed);
+        }
+        mouse::Event::ClickAway if cfg.click_away && hide::mode() != hide::Mode::Hidden => hide_to(app, hide::Mode::Hidden),
+        _ => {}
+    }
+}
+
+/// Installs or removes the global mouse monitor to match the settings. Main thread only.
+fn sync_mouse(app: &AppHandle, cfg: &HideSettings) {
+    if hide::supported() && cfg.enabled && (cfg.hover || cfg.click_away) {
+        let a = app.clone();
+        let ok = mouse::install(move |ev| on_mouse(&a, ev));
+        debug(&format!("mouse monitor installed: {ok}"));
+    } else {
+        mouse::uninstall();
+    }
+}
+
+/// Runs `f` on the main thread and waits for the result. Never call from the main thread.
+async fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .ok()?;
+    tokio::time::timeout(Duration::from_secs(5), rx).await.ok()?.ok()
+}
+
+// ------------------------------------------------------------------ commands (UI process, CLI -> here)
+
+#[derive(Serialize)]
+struct Dash {
+    snap: Arc<stats::Snapshot>,
+    ping: ping::View,
+    paused: bool,
+    version: &'static str,
+    awake: bool,
+    timer: Option<(u64, u64)>,
+    outages: Vec<history::Outage>,
+    hide: hide::Mode,
+}
+
+/// `BARWATCH_DEBUG=1` logs UI calls, which is how a headless run proves the web view loaded.
+fn debug(msg: &str) {
+    if std::env::var_os("BARWATCH_DEBUG").is_some() {
+        eprintln!("barwatch ui: {msg}");
+    }
+}
+
+fn restart_ping(st: &AppState, cfg: &Settings) {
+    let mut tasks = lock(&st.tasks);
+    tasks.drain(..).for_each(|t| t.abort());
+    *tasks = ping::start(&st.ping, cfg);
+}
+
+fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<Settings, String> {
+    let mut new = settings;
+    new.sanitize();
+    new.save(&st.cfg_path).map_err(|e| e.to_string())?;
+    let old = std::mem::replace(&mut *lock(&st.cfg), new.clone());
+    let ping_changed = old.ping_hosts != new.ping_hosts
+        || old.ping_interval_s != new.ping_interval_s
+        || old.loss_window != new.loss_window
+        || old.loss_mode != new.loss_mode
+        || old.active_interval_s != new.active_interval_s
+        || old.active_burst != new.active_burst
+        || old.dns_probe != new.dns_probe
+        || old.captive_check != new.captive_check
+        || old.public_ip != new.public_ip;
+    if ping_changed {
+        restart_ping(st, &new);
+    }
+    if old.bar != new.bar
+        || old.bar_mode != new.bar_mode
+        || old.hide.enabled != new.hide.enabled
+        || old.hide.chevron != new.hide.chevron
+        || old.widgets != new.widgets
+    {
+        rebuild_bar(app);
+    }
+    if old.hide != new.hide && hide::supported() {
+        let (cfg, was_enabled) = (new.hide.clone(), old.hide.enabled);
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            // Re-applying while hidden picks up allow-list changes; turning the feature on hides at once.
+            let mode = if !cfg.enabled {
+                hide::Mode::All
+            } else if !was_enabled {
+                hide::Mode::Hidden
+            } else {
+                hide::mode()
+            };
+            if !cfg.enabled || !was_enabled || hide::mode() != hide::Mode::All {
+                let _ = do_hide(&a, mode, &cfg);
+            }
+            sync_mouse(&a, &cfg);
+        });
+    }
+    if old.dock_icon != new.dock_icon {
+        #[cfg(target_os = "macos")]
+        let _ = app.set_dock_visibility(new.dock_icon);
+    }
+    if let Some(m) = st.menu.get() {
+        let _ = m.pause.set_checked(new.paused);
+    }
+    st.wake();
+    Ok(new)
+}
+
+fn to_json<T: Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing argument `{key}`"))
+}
+
+fn bool_arg(args: &Value, key: &str) -> Result<bool, String> {
+    args.get(key).and_then(Value::as_bool).ok_or_else(|| format!("missing argument `{key}`"))
+}
+
+fn open_with_system(arg: &str) -> Result<Value, String> {
+    std::process::Command::new("/usr/bin/open").arg(arg).spawn().map(|_| Value::Null).map_err(|e| e.to_string())
+}
+
+fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
+    let h = tauri::async_runtime::spawn_blocking(f);
+    async move { h.await.map_err(|e| e.to_string()) }
+}
+
+fn parse_mode(s: &str) -> Result<hide::Mode, String> {
+    match s {
+        "hidden" => Ok(hide::Mode::Hidden),
+        "revealed" => Ok(hide::Mode::Revealed),
+        "all" => Ok(hide::Mode::All),
+        other => Err(format!("unknown mode `{other}`")),
+    }
+}
+
+fn diagnostics(st: &AppState) -> String {
+    let (s, cfg) = (lock(&st.snap).clone(), lock(&st.cfg).clone());
+    let v = lock(&st.ping).view();
+    let b = s.battery.as_ref().map_or("no battery".to_string(), |b| format!("{:.0}%, {} cycles", b.percent, b.cycles.unwrap_or(0)));
+    let net = v.targets.iter().map(|t| format!("{} avg {} loss {:.0}%", t.host, fmt::ms(t.avg), t.loss)).collect::<Vec<_>>().join("; ");
+    format!(
+        "Barwatch {}\n{} on {}\nCPU {:.0}% (user {:.0} / system {:.0}), {} P + {} E cores\nMemory {} of {} (app {}, wired {}, compressed {}), swap {}\nDisk {} of {}\nBattery {}\nNetwork ↓ {}/s ↑ {}/s, {}\nHide icons: {} (supported: {})\nMenu bar: {}",
+        env!("CARGO_PKG_VERSION"),
+        s.os,
+        s.host,
+        s.cpu,
+        s.cpu_user,
+        s.cpu_system,
+        s.pcores,
+        s.ecores,
+        fmt::gb(s.mem_used),
+        fmt::gb(s.mem_total),
+        fmt::gb(s.mem_app),
+        fmt::gb(s.mem_wired),
+        fmt::gb(s.mem_compressed),
+        fmt::gb(s.swap_used),
+        fmt::gb(s.disk_used),
+        fmt::gb(s.disk_total),
+        b,
+        fmt::rate(s.net_down),
+        fmt::rate(s.net_up),
+        if net.is_empty() { "no ping data".to_string() } else { net },
+        if cfg.hide.enabled { "on" } else { "off" },
+        hide::supported(),
+        cfg.bar.join(", "),
+    )
+}
+
+/// `defaults` keys macOS reads for the gap between status items.
+fn icon_spacing(px: Option<u32>) -> Result<Value, String> {
+    let run = |args: &[&str]| std::process::Command::new("/usr/bin/defaults").args(args).status().map(|s| s.success()).unwrap_or(false);
+    let ok = match px {
+        Some(n) => {
+            let n = n.min(24).to_string();
+            run(&["-currentHost", "write", "-globalDomain", "NSStatusItemSpacing", "-int", &n])
+                && run(&["-currentHost", "write", "-globalDomain", "NSStatusItemSelectionPadding", "-int", &n])
+        }
+        None => {
+            let a = run(&["-currentHost", "delete", "-globalDomain", "NSStatusItemSpacing"]);
+            let b = run(&["-currentHost", "delete", "-globalDomain", "NSStatusItemSelectionPadding"]);
+            a || b
+        }
+    };
+    if ok {
+        to_json("Saved. Log out and back in (or restart your menu bar apps) to apply.")
+    } else {
+        Err("could not change the icon spacing".into())
+    }
+}
+
+/// Command line and `barwatch://` URL actions.
+async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, String> {
+    let st = app.state::<AppState>();
+    match action {
+        "toggle" => hide_toggle(app),
+        "hide" => {
+            announce_hidden();
+            hide_to(app, hide::Mode::Hidden)
+        }
+        "reveal" | "show" => hide_to(app, hide::Mode::Revealed),
+        "reveal-all" | "show-all" => hide_to(app, hide::Mode::All),
+        "open" | "dashboard" => ui::open(app, "popover", None),
+        "settings" => ui::open(app, "settings", None),
+        "pause" => {
+            if !lock(&st.cfg).paused {
+                toggle_pause(app);
+            }
+        }
+        "resume" => {
+            if lock(&st.cfg).paused {
+                toggle_pause(app);
+            }
+        }
+        "awake" => awake_set(
+            app,
+            match arg {
+                "off" => false,
+                "toggle" => !awake_on(&st),
+                _ => true,
+            },
+        ),
+        "timer" => match arg.parse::<u64>() {
+            Ok(min) if (1..=1440).contains(&min) => timer_start(app, min * 60),
+            _ => timer_stop(&st),
+        },
+        "quit" => app.exit(0),
+        "status" => {}
+        other => return Err(format!("unknown action `{other}`")),
+    }
+    to_json(json!({
+        "hide": hide::mode(),
+        "hide_supported": hide::supported(),
+        "paused": lock(&st.cfg).paused,
+        "awake": awake_on(&st),
+        "timer_left": timer_left(&st).map(|t| t.0),
+    }))
+}
+
+/// Every request from the UI process and the command line lands here.
+pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
+    let st = app.state::<AppState>();
+    match cmd {
+        "ping" => to_json("pong"),
+        "dash" => {
+            debug("dash");
+            let outages: Vec<history::Outage> = lock(&st.outages).log.iter().rev().take(5).cloned().collect();
+            to_json(Dash {
+                snap: lock(&st.snap).clone(),
+                ping: lock(&st.ping).view(),
+                paused: lock(&st.cfg).paused,
+                version: env!("CARGO_PKG_VERSION"),
+                awake: awake_on(&st),
+                timer: timer_left(&st),
+                outages,
+                hide: hide::mode(),
+            })
+        }
+        "settings_get" => {
+            debug("settings_get");
+            to_json(lock(&st.cfg).clone())
+        }
+        "settings_set" => {
+            let new: Settings = serde_json::from_value(args["settings"].clone()).map_err(|e| e.to_string())?;
+            to_json(apply_settings(app, &st, new)?)
+        }
+        "settings_export" => to_json(serde_json::to_string_pretty(&*lock(&st.cfg)).map_err(|e| e.to_string())?),
+        "settings_import" => {
+            let new: Settings = serde_json::from_str(str_arg(&args, "json")?).map_err(|e| format!("not a Barwatch settings file: {e}"))?;
+            to_json(apply_settings(app, &st, new)?)
+        }
+        "settings_reset" => to_json(apply_settings(app, &st, Settings::default())?),
+        "procs" => to_json(lock(&st.procs).get_or_insert_with(stats::Procs::new).top(6)),
+        "procs_stop" => {
+            *lock(&st.procs) = None;
+            st.trim_in.store(3, Relaxed);
+            Ok(Value::Null)
+        }
+        "top_net" => to_json(blocking(tools::top_net).await?),
+        "top_energy" => to_json(blocking(tools::top_energy).await?),
+        "smart" => to_json(blocking(tools::smart_status).await?),
+        "traceroute" => {
+            let host = str_arg(&args, "host")?.to_string();
+            to_json(blocking(move || tools::traceroute(&host)).await??)
+        }
+        "speed_test" => to_json(blocking(tools::speed_test).await??),
+        "wifi_power" => {
+            let on = bool_arg(&args, "on")?;
+            blocking(move || tools::wifi_power(on)).await??;
+            Ok(Value::Null)
+        }
+        "update_check" => to_json(blocking(|| tools::check_update(env!("CARGO_PKG_VERSION"))).await??),
+        "dns_info" => to_json(blocking(dns::info).await.unwrap_or_default()),
+        "dns_set" => {
+            let preset = str_arg(&args, "preset")?.to_string();
+            let p2 = preset.clone();
+            let msg = blocking(move || dns::set(&p2)).await??;
+            *lock(&st.dns_applied) = Some(preset);
+            to_json(msg)
+        }
+        "dns_set_custom" => {
+            let servers = str_arg(&args, "servers")?.to_string();
+            let s2 = servers.clone();
+            let msg = blocking(move || dns::set_custom(&s2)).await??;
+            *lock(&st.dns_applied) = Some(format!("custom:{servers}"));
+            to_json(msg)
+        }
+        "dns_flush" => {
+            blocking(dns::flush).await??;
+            to_json("DNS cache flushed")
+        }
+        "hide_status" => to_json(hide::status()),
+        "hide_mode" => {
+            if !hide::supported() {
+                return Err(hide::status().note);
+            }
+            let mode = parse_mode(str_arg(&args, "mode")?)?;
+            {
+                let mut c = lock(&st.cfg);
+                if mode == hide::Mode::Hidden && !c.hide.enabled {
+                    c.hide.enabled = true;
+                    let _ = c.save(&st.cfg_path);
+                }
+            }
+            let cfg = lock(&st.cfg).hide.clone();
+            let gen = st.hide_gen.fetch_add(1, Relaxed) + 1;
+            let a = app.clone();
+            let c2 = cfg.clone();
+            on_main(app, move || do_hide(&a, mode, &c2)).await.ok_or("timed out talking to the menu bar")??;
+            if mode != hide::Mode::Hidden {
+                schedule_rehide(app, gen, cfg.auto_rehide_s);
+            }
+            rebuild_bar(app);
+            to_json(hide::status())
+        }
+        // Kept for older UI code: `on = true` hides, `false` reveals everything.
+        "hide_set" => {
+            let mode = if bool_arg(&args, "on")? { "hidden" } else { "all" };
+            Box::pin(dispatch(app, "hide_mode", json!({ "mode": mode }))).await
+        }
+        "running_apps" => to_json(hide::running_apps()),
+        "awake_set" => {
+            awake_set(app, bool_arg(&args, "on")?);
+            to_json(awake_on(&st))
+        }
+        "timer_start" => {
+            let secs = args
+                .get("secs")
+                .and_then(Value::as_u64)
+                .filter(|s| (1..=86_400).contains(s))
+                .ok_or("timer length must be 1 second to 24 hours")?;
+            timer_start(app, secs);
+            Ok(Value::Null)
+        }
+        "timer_stop" => {
+            timer_stop(&st);
+            Ok(Value::Null)
+        }
+        "icon_spacing_set" => icon_spacing(args.get("px").and_then(Value::as_u64).map(|n| n as u32)),
+        "diagnostics" => to_json(diagnostics(&st)),
+        "autostart_get" => to_json(app.autolaunch().is_enabled().unwrap_or(false)),
+        "autostart_set" => {
+            let on = bool_arg(&args, "on")?;
+            let a = app.autolaunch();
+            (if on { a.enable() } else { a.disable() }).map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }
+        "open_url" => {
+            let url = str_arg(&args, "url")?;
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("only http(s) links can be opened".into());
+            }
+            open_with_system(url)
+        }
+        // macOS 26+ asks you to allow each app's menu bar items in System Settings.
+        "open_menubar_settings" => open_with_system("x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"),
+        "open_settings" => {
+            ui::open(app, "settings", None);
+            Ok(Value::Null)
+        }
+        "cli" => cli_action(app, str_arg(&args, "action")?, args.get("arg").and_then(Value::as_str).unwrap_or("")).await,
+        "quit" => {
+            app.exit(0);
+            Ok(Value::Null)
+        }
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+// ------------------------------------------------------------------ entry
+
+pub fn run() {
+    // One tray process per user: a second launch just exits.
+    if rpc::another_instance_running() {
+        return;
+    }
+    // Two workers are plenty for a handful of ping/DNS tasks and keep the thread count low.
+    let rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("bw-async").enable_all().build().expect("tokio runtime");
+    tauri::async_runtime::set(rt.handle().clone()); // `rt` lives until the process exits
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let handle = app.handle().clone();
+            let data_dir = handle.path().app_config_dir()?;
+            let cfg_path = data_dir.join("settings.json");
+            let cfg = Settings::load(&cfg_path);
+            let shared = Arc::new(Mutex::new(ping::Shared::default()));
+            let tasks = ping::start(&shared, &cfg);
+            app.manage(AppState {
+                cfg: Mutex::new(cfg.clone()),
+                cfg_path,
+                snap: Mutex::new(Arc::new(stats::Snapshot::default())),
+                ping: shared,
+                tasks: Mutex::new(tasks),
+                ui_open: AtomicUsize::new(0),
+                closed_at: AtomicU64::new(0),
+                // Trim start-up garbage back to the OS after the first few ticks.
+                trim_in: AtomicU32::new(3),
+                pop_pid: Mutex::new(None),
+                set_pid: Mutex::new(None),
+                sampler: OnceLock::new(),
+                procs: Mutex::new(None),
+                menu: OnceLock::new(),
+                bar: Mutex::new(bar::Bar::default()),
+                hide_gen: AtomicU64::new(0),
+                hover_gen: AtomicU64::new(0),
+                timer: Mutex::new(None),
+                awake: Mutex::new(None),
+                alerts: Mutex::new(alerts::Engine::default()),
+                outages: Mutex::new(history::Outages::load(&data_dir.join("outages.json"))),
+                dns_applied: Mutex::new(None),
+                dns_restore: Mutex::new(None),
+                data_dir,
+                started: Instant::now(),
+            });
+
+            let parts = build_menu(&handle, &cfg)?;
+            let st = handle.state::<AppState>();
+            bar::rebuild(&handle, &mut lock(&st.bar), &cfg, &parts.menu)?;
+            let _ = st.menu.set(parts);
+            handle.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
+            rpc::serve(handle.clone());
+            spawn_sampler(handle.clone());
+            #[cfg(target_os = "macos")]
+            if cfg.dock_icon {
+                let _ = handle.set_dock_visibility(true);
+            }
+
+            if hide::supported() {
+                use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+                let (toggle, all, dash) = (
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Comma),
+                    Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Comma),
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Period),
+                );
+                handle.plugin(
+                    tauri_plugin_global_shortcut::Builder::new()
+                        .with_handler(move |app, sc, ev| {
+                            if ev.state() != ShortcutState::Pressed {
+                                return;
+                            }
+                            if sc.matches(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER, Code::Comma) {
+                                hide_reveal_all(app);
+                            } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::Comma) {
+                                hide_toggle(app);
+                            } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::Period) {
+                                ui::open(app, "popover", None);
+                            }
+                        })
+                        .build(),
+                )?;
+                // A taken shortcut is not an error worth failing start-up for.
+                for sc in [toggle, all, dash] {
+                    let _ = handle.global_shortcut().register(sc);
+                }
+                if cfg.hide.enabled {
+                    hide_post(&handle, hide::Mode::Hidden);
+                    sync_mouse(&handle, &cfg.hide);
+                }
+            }
+            // `--show` opens the settings window right away (handy for CLI launches).
+            if std::env::args().any(|a| a == "--show") {
+                ui::open(&handle, "settings", None);
+                if std::env::var_os("BARWATCH_DEBUG").is_some() {
+                    // Memory measurements: close the window again to prove the web view is freed.
+                    let h = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(14)).await;
+                        ui::close_all(&h);
+                    });
+                }
+            }
+            Ok(())
+        })
+        .build(crate::context())
+        .expect("failed to build Barwatch");
+
+    app.run(|app, event| match event {
+        // Never quit just because no window is open.
+        RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
+        RunEvent::Exit => {
+            ui::close_all(app);
+            // Releasing the assertion explicitly is polite; macOS also drops it when we exit.
+            hide::deactivate();
+            let _ = std::fs::remove_file(rpc::socket_path());
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => ui::open(app, "popover", None),
+        // `barwatch://toggle`, `barwatch://reveal-all`, `barwatch://timer?minutes=25`, ...
+        RunEvent::Opened { urls } => {
+            for url in urls.iter().filter(|u| u.scheme() == "barwatch") {
+                let action = url.host_str().unwrap_or("").to_string();
+                let arg = url.query_pairs().next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+                let a = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = cli_action(&a, &action, &arg).await;
+                });
+            }
+        }
+        _ => {
+            let _ = app;
+        }
+    });
+}

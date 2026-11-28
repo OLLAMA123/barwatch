@@ -1,0 +1,138 @@
+//! Tiny IORegistry reader for what sysinfo does not cover: battery details and the
+//! battery level of Bluetooth HID devices. macOS only.
+
+use core_foundation::{
+    base::{kCFAllocatorDefault, CFType, TCFType},
+    boolean::CFBoolean,
+    dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionaryRef},
+    number::CFNumber,
+    string::CFString,
+};
+use io_kit_sys::{IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperties, IOServiceGetMatchingServices, IOServiceMatching};
+use serde::Serialize;
+use std::{ffi::CStr, ptr};
+
+pub struct Props(CFDictionary<CFString, CFType>);
+
+impl Props {
+    pub fn int(&self, key: &'static str) -> Option<i64> {
+        self.0.find(CFString::from_static_string(key))?.downcast::<CFNumber>()?.to_i64()
+    }
+    pub fn flag(&self, key: &'static str) -> Option<bool> {
+        self.0.find(CFString::from_static_string(key))?.downcast::<CFBoolean>().map(bool::from)
+    }
+    pub fn dict(&self, key: &'static str) -> Option<Props> {
+        let v = self.0.find(CFString::from_static_string(key))?;
+        let d = v.downcast::<CFDictionary>()?;
+        // SAFETY: re-typing a dictionary we just proved is one; the get rule retains it.
+        Some(Props(unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(d.as_concrete_TypeRef()) }))
+    }
+    pub fn text(&self, key: &'static str) -> Option<String> {
+        self.0.find(CFString::from_static_string(key))?.downcast::<CFString>().map(|s| s.to_string())
+    }
+}
+
+/// Calls `f` with the properties of every registry entry of IOKit class `class`.
+pub fn for_each(class: &CStr, mut f: impl FnMut(&Props)) {
+    // SAFETY: plain IOKit calls; every object we obtain is released, and the property
+    // dictionary is adopted under the create rule so CoreFoundation frees it.
+    unsafe {
+        let matching = IOServiceMatching(class.as_ptr());
+        if matching.is_null() {
+            return;
+        }
+        let mut iter = 0;
+        // Consumes the `matching` reference. 0 = default main port.
+        if IOServiceGetMatchingServices(0, matching as CFDictionaryRef, &mut iter) != 0 {
+            return;
+        }
+        loop {
+            let svc = IOIteratorNext(iter);
+            if svc == 0 {
+                break;
+            }
+            let mut props: CFMutableDictionaryRef = ptr::null_mut();
+            if IORegistryEntryCreateCFProperties(svc, &mut props, kCFAllocatorDefault, 0) == 0 && !props.is_null() {
+                let dict = CFDictionary::<CFString, CFType>::wrap_under_create_rule(props as CFDictionaryRef);
+                f(&Props(dict));
+            }
+            IOObjectRelease(svc);
+        }
+        IOObjectRelease(iter);
+    }
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Battery {
+    pub percent: f32,
+    pub charging: bool,
+    pub plugged: bool,
+    pub full: bool,
+    pub cycles: Option<u32>,
+    /// Maximum capacity vs design capacity, percent.
+    pub health: Option<f32>,
+    pub temp_c: Option<f32>,
+    /// Rated wattage of the connected charger.
+    pub adapter_watts: Option<u32>,
+    /// Absolute power flow in watts (negative number = discharging is shown via `charging`).
+    pub watts: Option<f32>,
+    pub minutes: Option<u32>,
+}
+
+fn parse_battery(p: &Props) -> Option<Battery> {
+    let cur = p.int("CurrentCapacity")?;
+    let max = p.int("MaxCapacity").filter(|m| *m > 0).unwrap_or(100);
+    // Capacities live in the nested `BatteryData` dictionary on Apple Silicon.
+    let data = p.dict("BatteryData");
+    let cap = |key: &'static str| data.as_ref().and_then(|d| d.int(key)).or_else(|| p.int(key)).filter(|v| *v > 0);
+    let design = cap("DesignCapacity");
+    let raw_max = cap("NominalChargeCapacity").or_else(|| cap("AppleRawMaxCapacity"));
+    let minutes = p.int("TimeRemaining").filter(|m| (0..65535).contains(m)).map(|m| m as u32);
+    let watts = match (p.int("Voltage"), p.int("Amperage")) {
+        (Some(mv), Some(ma)) => Some((mv as f64 * ma as f64 / 1e6).abs() as f32),
+        _ => None,
+    };
+    Some(Battery {
+        percent: (100.0 * cur as f32 / max as f32).clamp(0.0, 100.0),
+        charging: p.flag("IsCharging").unwrap_or(false),
+        plugged: p.flag("ExternalConnected").unwrap_or(false),
+        full: p.flag("FullyCharged").unwrap_or(false),
+        cycles: p.int("CycleCount").and_then(|c| u32::try_from(c).ok()),
+        health: match (raw_max, design) {
+            (Some(r), Some(d)) => Some((100.0 * r as f32 / d as f32).clamp(0.0, 150.0)),
+            _ => None,
+        },
+        temp_c: p.int("Temperature").map(|t| t as f32 / 100.0).filter(|t| (-20.0..120.0).contains(t)),
+        watts,
+        adapter_watts: p.dict("AdapterDetails").and_then(|a| a.int("Watts")).and_then(|w| u32::try_from(w).ok()).filter(|w| *w > 0),
+        minutes,
+    })
+}
+
+pub fn battery() -> Option<Battery> {
+    let mut out = None;
+    for_each(c"AppleSmartBattery", |p| {
+        if out.is_none() {
+            out = parse_battery(p);
+        }
+    });
+    out
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub percent: u32,
+}
+
+/// Battery level of connected Apple/HID Bluetooth peripherals (keyboard, mouse, trackpad...).
+pub fn bluetooth() -> Vec<Device> {
+    let mut out: Vec<Device> = vec![];
+    for_each(c"AppleDeviceManagementHIDEventService", |p| {
+        let (Some(pct), Some(name)) = (p.int("BatteryPercent"), p.text("Product")) else { return };
+        if (0..=100).contains(&pct) && !out.iter().any(|d| d.name == name) {
+            out.push(Device { name, percent: pct as u32 });
+        }
+    });
+    out
+}

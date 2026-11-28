@@ -1,0 +1,198 @@
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="112" alt="Barwatch icon">
+</p>
+
+<h1 align="center">Barwatch</h1>
+
+<p align="center">
+  <b>One tiny menu bar app: hide icons, watch your network, monitor your Mac.</b><br>
+  Rust + Tauri 2. About 21 MB of memory while idle, and zero web view until you open the dashboard.
+</p>
+
+<p align="center">
+  <a href="https://github.com/OLLAMA123/barwatch/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/OLLAMA123/barwatch/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="macOS 12+" src="https://img.shields.io/badge/macOS-12%2B-blue">
+  <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-green">
+</p>
+
+Barwatch merges three open-source menu bar apps into one lean native-feeling tool and adds a lot on top:
+
+| Idea | From | In Barwatch |
+| --- | --- | --- |
+| A calm menu bar that hides icons until you ask | [Dimble](https://github.com/fif7y/dimble) | **Hide**: per-app sections, hotkeys, hover reveal, chevron |
+| Network and DNS monitoring at a glance | [PingBar](https://github.com/jedisct1/pingbar) | **Ping**: latency, loss, jitter, DNS, captive portals |
+| System monitor in the menu bar | [Stats](https://github.com/exelban/Stats) | **Stats**: CPU, GPU, memory, disks, network, Wi-Fi, battery, sensors |
+
+Every Stats module becomes its own menu bar item with a tiny live graph and a value, like Stats. Click one for the dashboard.
+
+<p align="center">
+  <img src="docs/screenshots/overview.jpg" width="260" alt="Overview">
+  <img src="docs/screenshots/network.jpg" width="260" alt="Network">
+  <img src="docs/screenshots/tools.jpg" width="260" alt="Tools">
+</p>
+
+## Why it is light
+
+- **The menu bar process never loads a web view.** It is Rust plus AppKit status items. Measured on an M3 Max, macOS 27.2: **21-22 MB physical footprint**, 9 threads, about 2% of one core with three live graph items at a 2 s interval (about 0.3% with a single text item).
+- **The dashboard is a second, short-lived process.** Click an item and `barwatch --ui popover` starts; close the window and the process, its WebKit helpers and every byte they held are gone. The tray process stays at 21 MB no matter how often you open it. (Open: about 31 MB for the window process plus about 60 MB of WebKit helpers; closed: 0.)
+- Sampling is selective: sensors, Wi-Fi, Bluetooth and the process table are only read while the dashboard is open. History lives in fixed-size ring buffers. The heap is trimmed back to the OS after start-up and after every close.
+- Status item graphs are 36 px template images drawn in plain Rust (no font, image or chart library), redrawn at most every 6 s; titles update every tick.
+- No telemetry, no account. See [Privacy](#privacy).
+
+Details and the measurement method: [docs/RAM.md](docs/RAM.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Install
+
+Download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch right-click the app and choose **Open** (or run `xattr -cr /Applications/Barwatch.app`).
+
+macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Barwatch has a shortcut button).
+
+Maintainers: run **Actions › Release › Run workflow** (or push a `v*` tag) to build the universal `.dmg` and attach it to a GitHub release.
+
+Build from source:
+
+```bash
+git clone https://github.com/OLLAMA123/barwatch && cd barwatch
+npm install && npm run tauri build      # needs Rust (rustup) and Xcode command line tools
+```
+
+## Features
+
+### Stats (menu bar monitor)
+
+- **CPU**: total, user / system / idle, per core grouped into efficiency and performance cores, load average, uptime, temperature, top processes.
+- **Memory**: App / Wired / Compressed / Cached / Free exactly as Activity Monitor counts them, swap, pressure level, top processes.
+- **GPU**: utilization (and temperature where the Mac exposes a GPU sensor).
+- **Disks**: every volume with usage bars, read / write speed, SMART health, top disk-activity processes.
+- **Network**: download / upload speed with history, usage today and since launch, interface and addresses, optional public IP, **Wi-Fi** signal, noise, link speed and channel (network name needs Location Services), top network processes.
+- **Battery**: level, state, time left, power draw, charger wattage, maximum capacity, cycles, temperature, top energy users.
+- **Sensors**: grouped temperatures (CPU cores, SSD, battery, power management) with a "show all" list. **Bluetooth** peripheral batteries. **Clocks** for any time zones.
+- **Menu bar widgets** per module: bar graph, line graph, gauge, ring or text only. Choose modules, order and labels. One item per module or a single combined item.
+
+### Ping (network monitor)
+
+- ICMP latency to up to four hosts, **no root needed**; optional `tcp:host:443` probes for hosts that drop ping.
+- Packet loss, jitter, min / avg / max, a quality grade, a sparkline with loss marks. Loss is **passive** (regular probes) or **active** (short bursts, like PingBar).
+- Latency of your DNS resolvers plus 1.1.1.1 / 8.8.8.8 / 9.9.9.9. **One-click DNS** presets (Cloudflare, Google, Quad9, 114DNS, **dnscrypt-proxy**), custom servers, flush cache.
+- **Captive portal** detection with an "Open login" button and optional DNS auto-revert.
+- **Outage log** that survives restarts, a warning marker in the menu bar above your latency threshold.
+
+### Hide (menu bar manager)
+
+macOS 27 only. **Experimental**: see [limits](#limits-and-honest-notes).
+
+- Three sections like Dimble: **Visible** (never hidden), **Hidden** (back on a reveal) and **Always hidden** (only on "reveal all"), assigned per app, plus the system items that stay visible.
+- Reveal with the **chevron** (click: reveal or hide, double-click: everything), **⌥⌘,** and **⌃⌥⌘,**, **hover** in the right part of the menu bar, or the menu. Hide again after a delay or when you click elsewhere.
+- Chevron styles: chevrons, arrow, dots, eye. Experimental tighter icon spacing.
+
+### More than the originals
+
+Alerts (CPU, memory pressure, disk space, battery, temperature, latency, loss, outage, captive portal) · **keep awake** · **timer** with menu bar countdown · **speed test** (Apple `networkQuality`) · **traceroute** · Wi-Fi on / off · per-process network and energy · diagnostics report · settings export, import and reset · update check · Dock icon option · launch at login · a **command line and `barwatch://` URLs** for Shortcuts, Raycast or BetterTouchTool:
+
+```bash
+barwatch toggle | hide | reveal | reveal-all | open | settings
+barwatch awake on | off          barwatch timer 25 | stop
+barwatch pause | resume | status | quit
+open "barwatch://toggle"         open "barwatch://timer?minutes=25"
+```
+
+## Feature parity
+
+Legend: ✅ done, 🟡 partly, ❌ not implemented.
+
+<details>
+<summary><b>Dimble</b></summary>
+
+| Dimble feature | Barwatch |
+| --- | --- |
+| Hide and reveal menu bar icons on macOS 27 | ✅ same system mechanism |
+| Visible / Hidden / Always hidden sections | ✅ per app |
+| Layout editor with app icons and drag and drop | 🟡 per-app section picker, no icon previews |
+| Reveal: hotkeys ⌥⌘, and ⌃⌥⌘, | ✅ |
+| Reveal on hover with delay | ✅ |
+| Reveal by clicking empty menu bar space, middle click | ❌ chevron click / double-click instead |
+| Auto-hide after a delay or on click elsewhere | ✅ |
+| Animation styles (instant, smooth, fade) | ❌ macOS' own animation |
+| Panel or row with hidden icons, type to find | ❌ |
+| Search the menu bar (⌥⌘K) | ❌ |
+| Keep Live Activities | ❌ |
+| Shortcuts actions, `dimble://` links | 🟡 CLI and `barwatch://` links, no Shortcuts actions |
+| Per-display behavior | ❌ |
+| Built-in replacements (media, AirDrop, camera pill, focus...) | ❌ keep-awake and timer instead |
+| Separators, app launchers | ❌ |
+| Menu bar icon styles | 🟡 four styles |
+| Tighter icon spacing | 🟡 experimental |
+| Update checks | 🟡 manual, via GitHub releases |
+</details>
+
+<details>
+<summary><b>PingBar</b></summary>
+
+| PingBar feature | Barwatch |
+| --- | --- |
+| Latency in the menu bar, loss ring | ✅ ring widget |
+| Packet loss passive / active, window, thresholds | ✅ |
+| Sparkline with avg / min / max | ✅ plus jitter and grade |
+| Interface addresses, DNS resolvers | ✅ plus resolver latency |
+| One-click DNS presets incl. dnscrypt-proxy | ✅ plus custom servers and flush |
+| Captive portal detection, DNS auto-revert | ✅ |
+| Preferences (interval, host, thresholds, login item) | ✅ |
+| HTTP HEAD probes of a URL | 🟡 ICMP and TCP instead |
+</details>
+
+<details>
+<summary><b>Stats</b></summary>
+
+| Stats feature | Barwatch |
+| --- | --- |
+| CPU (usage, split, cores, load, uptime, top processes) | ✅ |
+| CPU frequency | ❌ needs privileged access |
+| GPU utilization | ✅ |
+| Memory (breakdown, swap, pressure, top processes) | ✅ |
+| Disk (usage, I/O, SMART, top processes) | ✅ |
+| Network (speed, totals, Wi-Fi, public IP, top processes) | ✅ |
+| Battery (health, cycles, power, adapter, top energy) | ✅ |
+| Sensors: temperatures | ✅ |
+| Sensors: voltage, power, fans, fan control | ❌ |
+| Bluetooth device batteries | 🟡 Apple HID peripherals |
+| Multiple time zone clock | ✅ |
+| Widgets: mini, line, bar, pie, text, speed, battery | ✅ bars, line, gauge, ring, text (monochrome) |
+| Notifications and thresholds | ✅ |
+| Update interval, Dock icon, launch at login | ✅ |
+| Remote dashboard, macOS desktop widgets | ❌ by design: no account, no server |
+</details>
+
+## Privacy
+
+Everything stays on your Mac. The only traffic Barwatch generates:
+
+- ICMP / TCP probes and DNS queries to the hosts and resolvers you configure (defaults 1.1.1.1, 8.8.8.8, 9.9.9.9 and your system resolver);
+- an HTTP request to `captive.apple.com` once a minute for portal detection (switch off in Settings);
+- `api.ipify.org` every 10 minutes **only if** you turn on "Show public IP";
+- `api.github.com` **only when** you press "Check for updates".
+
+Changing DNS or flushing the cache goes through macOS's own administrator dialog. Barwatch never stores a password. The tray and UI processes talk over a Unix socket (mode 0600) in your per-user temp folder.
+
+## Limits and honest notes
+
+- **Hiding uses a private macOS 27 API** (`MenuBarClientCore` assessment mode, the same mechanism Dimble relies on). The call is accepted on macOS 27.2.1 and the Hidden / Revealed / All switching works, but the author could not look at the screen while developing (no screen-recording or accessibility access), so the visual result, including whether Barwatch's own items stay visible while others are hidden, is **unverified**. Hotkeys, `barwatch reveal` and `barwatch://reveal-all` always work even if the icons are gone. Apple may change the API in any point release, and it cannot be offered on older systems (the old "push icons off screen" trick no longer works on macOS 27). Hiding can only work per app, as in Dimble. Run from a bundled `.app`: an unbundled dev binary has no bundle id and hides its own items too.
+- Some Control Center extras (AirDrop, Focus, a running timer) are removed by macOS itself while hiding is active and return when it ends.
+- Notifications are delivered with `osascript`, so macOS attributes them to *Script Editor*.
+- Wi-Fi network names need Location Services. Fans, voltage and CPU frequency are not available without privileged access.
+- Apple Silicon first. Release builds are universal but only tested on arm64. Not notarized yet.
+- Menu bar space is finite: macOS silently drops items that do not fit. Show fewer modules or use the Hide feature.
+
+## Development
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml --features custom-protocol
+cargo run  --manifest-path src-tauri/Cargo.toml --features custom-protocol          # tray process
+BARWATCH_DEBUG=1 cargo run ... -- --show                                           # + settings, logs status items
+python3 -m http.server -d ui 8000   # then open http://localhost:8000/#mock to design the UI with fake data
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). `scripts/measure-ram.sh` reproduces the memory numbers above.
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). Barwatch contains no code from Dimble (GPL-3.0), PingBar (MIT) or Stats (MIT); it reimplements their ideas in Rust. Thanks to their authors.

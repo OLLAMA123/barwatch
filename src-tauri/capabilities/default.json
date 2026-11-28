@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Barwatch UI windows (created on demand).",
+  "windows": ["popover", "settings"],
+  "permissions": ["core:default"]
+}
