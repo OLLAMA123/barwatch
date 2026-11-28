@@ -47,6 +47,12 @@ Download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch
 
 macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Barwatch has a shortcut button).
 
+Optional, to use the `barwatch` command in a terminal:
+
+```bash
+ln -s /Applications/Barwatch.app/Contents/MacOS/barwatch /opt/homebrew/bin/barwatch
+```
+
 Maintainers: run **Actions › Release › Run workflow** (or push a `v*` tag) to build the universal `.dmg` and attach it to a GitHub release.
 
 Build from source:
