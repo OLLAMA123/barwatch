@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Add these repository secrets to sign and notarize the build:
