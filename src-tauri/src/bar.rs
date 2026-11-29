@@ -1,13 +1,13 @@
-//! Menu bar presence, Stats style: one status item per enabled module, each with a tiny
-//! graph (a template image from `widget`) and a native text title. Nothing here creates a
-//! window or web view.
+//! Menu bar presence, Stats style: one status item per enabled module. Each item is a single
+//! compact widget image (see `widget`): a two-line label and value, plus an optional mini
+//! chart, ring or capsule. Nothing here creates a window or web view.
 
 use crate::{
     app, fmt, hide, ping,
     settings::Settings,
     stats::Snapshot,
     ui,
-    widget::{self, Img},
+    widget::{self, Part},
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -21,15 +21,11 @@ use tauri::{
     AppHandle, Wry,
 };
 
-const COLS: u32 = 12;
-/// Graphs redraw at most this often while titles follow every tick. Updating a status item
-/// image costs about 7 ms of main-thread time (measured), so this roughly halves the bar's CPU.
-const GRAPH_EVERY: Duration = Duration::from_secs(6);
+/// Tooltips are for accessibility and mouse-over; refreshing them every tick would be wasted work.
+const TIP_EVERY: Duration = Duration::from_secs(8);
 // Debug counters (BARWATCH_DEBUG): time spent in status item calls, nanoseconds and call counts.
 static ICON_NS: AtomicU64 = AtomicU64::new(0);
 static ICON_N: AtomicU64 = AtomicU64::new(0);
-static TITLE_NS: AtomicU64 = AtomicU64::new(0);
-static TITLE_N: AtomicU64 = AtomicU64::new(0);
 /// Item id used for the single combined item and as the app-glyph fallback.
 const MAIN: &str = "main";
 /// The hide/reveal chevron.
@@ -42,11 +38,11 @@ const LABELS: [(&str, &str); 11] = [
     ("disk", "SSD"),
     ("net", ""),
     ("batt", "BAT"),
-    ("ping", ""),
+    ("ping", "PING"),
     ("temp", "TEMP"),
-    ("wifi", ""),
-    ("clock", ""),
-    ("timer", ""),
+    ("wifi", "WI-FI"),
+    ("clock", "TIME"),
+    ("timer", "TIMER"),
 ];
 
 /// Everything besides the samples that a face can depend on.
@@ -56,33 +52,30 @@ pub struct Ctx {
     pub timer: Option<(u64, u64)>,
     /// Icons are currently revealed (chevron points the other way).
     pub hide_open: bool,
-    pub clock: String,
+    /// (label, `HH:MM`) of the clock module.
+    pub clock: (String, String),
 }
 
-pub enum Pic {
-    /// Title only.
-    None,
-    /// The app's own glyph.
-    Glyph,
-    Img(Img),
-}
-
+/// What one status item shows: the widget parts and a plain-text description.
 pub struct Face {
-    pub title: String,
-    pub pic: Pic,
+    pub parts: Vec<Part>,
+    pub tip: String,
 }
 
-fn with_label(cfg: &Settings, module: &str, value: String) -> String {
-    let label = LABELS.iter().find(|(m, _)| *m == module).map_or("", |(_, l)| *l);
+fn label_of(module: &str) -> &'static str {
+    LABELS.iter().find(|(m, _)| *m == module).map_or("", |(_, l)| *l)
+}
+
+/// Label above the value, or just the value when labels are switched off.
+fn block(cfg: &Settings, label: &str, value: String, reserve: &'static str) -> Part {
     if cfg.bar_labels && !label.is_empty() {
-        format!("{label} {value}")
+        Part::Mini { label: label.into(), value, reserve }
     } else {
-        value
+        Part::Value { text: value, reserve }
     }
 }
 
-/// Latency text for the menu bar: fastest host's last reply, `⚠` above the threshold,
-/// `offline` when every host failed.
+/// Latency for the menu bar: the fastest host's last reply, `offline` when every host failed.
 pub fn ping_text(cfg: &Settings, v: &ping::View) -> Option<String> {
     if v.targets.is_empty() {
         return None;
@@ -91,17 +84,14 @@ pub fn ping_text(cfg: &Settings, v: &ping::View) -> Option<String> {
         return Some("…".into());
     }
     match v.targets.iter().filter_map(|t| t.last).reduce(f32::min) {
-        Some(ms) => {
-            let warn = if ms >= cfg.ping_warn_ms as f32 { "⚠ " } else { "" };
-            Some(format!("{warn}{}", fmt::pad(&fmt::ms(ms), 5)))
-        }
+        Some(ms) => Some(format!("{}{}", if ms >= cfg.ping_warn_ms as f32 { "⚠ " } else { "" }, fmt::ms(ms))),
         None => Some("offline".into()),
     }
 }
 
 fn default_style(module: &str) -> &'static str {
     match module {
-        "cpu" | "gpu" | "net" | "ping" | "wifi" => "bars",
+        "cpu" | "gpu" | "ping" | "wifi" => "bars",
         "mem" | "disk" | "batt" | "temp" => "gauge",
         "timer" => "ring",
         _ => "text",
@@ -112,102 +102,144 @@ pub fn style_of<'a>(cfg: &'a Settings, module: &str) -> &'a str {
     cfg.widgets.get(module).map_or_else(|| default_style(module), String::as_str)
 }
 
-/// Draws `style` for a value: `hist` feeds bars/line, `frac` feeds gauge/ring. Styles that need
-/// a history fall back to a gauge for modules that have none.
-fn picture(style: &str, hist: &[f32], max: f32, frac: f32, nub: bool) -> Pic {
+/// Adds the chart, capsule or ring for `style` next to `block`. Styles that need a history fall
+/// back to a capsule for modules that have none.
+fn styled(style: &str, block: Part, hist: &[f32], max: f32, frac: f32) -> Vec<Part> {
     let style = if hist.is_empty() && matches!(style, "bars" | "line") { "gauge" } else { style };
     match style {
-        "text" => Pic::None,
-        "line" => Pic::Img(widget::line(hist, max, COLS)),
-        "gauge" => Pic::Img(widget::gauge(frac, nub)),
-        "ring" => Pic::Img(widget::ring(frac)),
-        _ => Pic::Img(widget::bars(hist, max, COLS)),
+        "text" => vec![block],
+        "line" => vec![block, Part::Line { vals: hist.to_vec(), max }],
+        "gauge" => vec![block, Part::Capsule(frac)],
+        "ring" => vec![Part::Ring(frac), block],
+        _ => vec![block, Part::Bars { vals: hist.to_vec(), max }],
     }
 }
 
-/// `HH:MM` in the first configured zone (local time when none or unknown).
-pub fn clock_text(cfg: &Settings) -> String {
+/// Local time in the first configured zone as (label, `HH:MM`); local time when none or unknown.
+pub fn clock(cfg: &Settings) -> (String, String) {
     use chrono::{Local, Utc};
     if let Some(tz) = cfg.clocks.first().and_then(|z| z.parse::<chrono_tz::Tz>().ok()) {
-        let city = cfg.clocks[0].rsplit('/').next().unwrap_or("").replace('_', " ");
-        let t = Utc::now().with_timezone(&tz).format("%H:%M");
-        return if cfg.bar_labels { format!("{city} {t}") } else { t.to_string() };
+        let city = cfg.clocks[0].rsplit('/').next().unwrap_or("").replace('_', " ").to_uppercase();
+        return (city, Utc::now().with_timezone(&tz).format("%H:%M").to_string());
     }
-    Local::now().format("%H:%M").to_string()
+    ("TIME".into(), Local::now().format("%H:%M").to_string())
 }
 
 fn mmss(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Title and picture for one module. A module with nothing to show yet reads `—`.
+/// Widget parts and description for one module. A module with nothing to show yet reads `—`.
 pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face {
-    let pct = |p: f32| fmt::pad(&fmt::pct(p), 3);
-    let style = style_of(cfg, module);
-    let dash = || Face { title: "—".into(), pic: picture(style, &[], 1.0, 0.0, false) };
+    let (style, label) = (style_of(cfg, module), label_of(module));
+    let pct = |p: f32| if p.round() >= 100.0 { "100".to_string() } else { fmt::pct(p) };
+    let simple = |value: String, hist: &[f32], max: f32, frac: f32, tip: String| Face {
+        parts: styled(style, block(cfg, label, value, "99%"), hist, max, frac),
+        tip,
+    };
+    let dash = |tip: &str| Face { parts: styled(style, block(cfg, label, "—".into(), "99%"), &[], 1.0, 0.0), tip: tip.into() };
     match module {
-        "cpu" => Face { title: with_label(cfg, module, pct(s.cpu)), pic: picture(style, &s.cpu_hist, 100.0, s.cpu / 100.0, false) },
+        "cpu" => simple(pct(s.cpu), &s.cpu_hist, 100.0, s.cpu / 100.0, format!("CPU {}", pct(s.cpu))),
         "mem" => {
             let p = 100.0 * s.mem_used as f32 / s.mem_total.max(1) as f32;
-            Face { title: with_label(cfg, module, pct(p)), pic: picture(style, &s.mem_hist, 100.0, p / 100.0, false) }
+            simple(pct(p), &s.mem_hist, 100.0, p / 100.0, format!("Memory {} of {}", fmt::gb(s.mem_used), fmt::gb(s.mem_total)))
         }
         "gpu" => match s.gpu {
-            Some(g) => Face { title: with_label(cfg, module, pct(g)), pic: picture(style, &s.gpu_hist, 100.0, g / 100.0, false) },
-            None => dash(),
+            Some(g) => simple(pct(g), &s.gpu_hist, 100.0, g / 100.0, format!("GPU {}", pct(g))),
+            None => dash("GPU unavailable"),
         },
         "disk" => {
             let p = 100.0 * s.disk_used as f32 / s.disk_total.max(1) as f32;
-            Face { title: with_label(cfg, module, pct(p)), pic: picture(style, &[], 100.0, p / 100.0, false) }
+            simple(pct(p), &[], 100.0, p / 100.0, format!("Disk {} of {}", fmt::gb(s.disk_used), fmt::gb(s.disk_total)))
         }
         "net" => {
             let top = s.down_hist.iter().copied().fold(1024.0, f32::max);
-            Face {
-                title: format!("↓{} ↑{}", fmt::pad(&fmt::rate(s.net_down), 4), fmt::pad(&fmt::rate(s.net_up), 4)),
-                pic: picture(style, &s.down_hist, top, s.net_down as f32 / top, false),
-            }
+            let rows = Part::Rows { up: fmt::rate(s.net_up), down: fmt::rate(s.net_down) };
+            let parts = match style {
+                "bars" => vec![rows, Part::Bars { vals: s.down_hist.clone(), max: top }],
+                "line" => vec![rows, Part::Line { vals: s.down_hist.clone(), max: top }],
+                _ => vec![rows],
+            };
+            Face { parts, tip: format!("Network ↓ {}/s ↑ {}/s", fmt::rate(s.net_down), fmt::rate(s.net_up)) }
         }
         "batt" => match &s.battery {
             Some(b) => {
-                let bolt = if b.charging { "⚡" } else { "" };
-                Face {
-                    title: with_label(cfg, module, format!("{}{bolt}", pct(b.percent))),
-                    pic: picture(style, &[], 100.0, b.percent / 100.0, true),
-                }
+                let value = pct(b.percent);
+                let parts = match style {
+                    "text" => vec![block(cfg, label, value.clone(), "99%")],
+                    "ring" => vec![Part::Ring(b.percent / 100.0), Part::Value { text: value.clone(), reserve: "99%" }],
+                    _ => vec![
+                        Part::Battery { frac: b.percent / 100.0, charging: b.charging },
+                        Part::Value { text: value.clone(), reserve: "99%" },
+                    ],
+                };
+                Face { parts, tip: format!("Battery {value}{}", if b.charging { ", charging" } else { "" }) }
             }
-            None => dash(),
+            None => dash("No battery"),
         },
         "ping" => match ping_text(cfg, v) {
-            Some(title) => {
+            Some(text) => {
                 let hist: Vec<f32> = v.targets.first().map(|t| t.hist.iter().map(|h| h.unwrap_or(0.0)).collect()).unwrap_or_default();
                 let loss = v.targets.iter().map(|t| t.loss).fold(0.0, f32::max);
-                Face { title, pic: picture(style, &hist, cfg.ping_warn_ms as f32, loss / 100.0, false) }
+                let warn = text.starts_with('⚠');
+                let (value, name) = if text == "offline" {
+                    ("—".to_string(), "OFFLINE")
+                } else {
+                    (text.trim_start_matches("⚠ ").to_string(), if warn { "SLOW" } else { label })
+                };
+                Face {
+                    parts: styled(style, block(cfg, name, value, "99ms"), &hist, cfg.ping_warn_ms as f32, loss / 100.0),
+                    tip: format!("Ping {text}"),
+                }
             }
-            None => dash(),
+            None => dash("Ping off"),
         },
         "temp" => match s.cpu_temp {
-            Some(t) => Face { title: with_label(cfg, module, format!("{t:.0}°")), pic: picture(style, &[], 1.0, t / 110.0, false) },
-            None => dash(),
+            Some(t) => Face {
+                parts: styled(style, block(cfg, label, format!("{t:.0}°"), "99°"), &[], 1.0, t / 110.0),
+                tip: format!("CPU temperature {t:.0} °C"),
+            },
+            None => dash("No temperature sensor"),
         },
         "wifi" => match &s.wifi {
-            Some(w) => {
-                Face { title: format!("{}", w.rssi), pic: if style == "text" { Pic::None } else { Pic::Img(widget::signal(w.bars())) } }
-            }
+            Some(w) => Face {
+                parts: vec![Part::Signal(w.bars()), block(cfg, label, w.rssi.to_string(), "-100")],
+                tip: format!("Wi-Fi {} dBm, {:.0} Mbit/s", w.rssi, w.tx_rate),
+            },
             // Wi-Fi is only read while the dashboard is open, so the bar shows a dash until then.
-            None => Face { title: "—".into(), pic: Pic::Img(widget::signal(0)) },
+            None => Face { parts: vec![Part::Signal(0), block(cfg, label, "—".into(), "-100")], tip: "Wi-Fi".into() },
         },
-        "clock" => Face { title: ctx.clock.clone(), pic: Pic::None },
-        "timer" => match ctx.timer {
-            Some((left, total)) => Face { title: mmss(left), pic: picture(style, &[], 1.0, left as f32 / total.max(1) as f32, false) },
-            None => Face { title: String::new(), pic: picture(style, &[], 1.0, 0.0, false) },
+        "clock" => {
+            let (city, time) = &ctx.clock;
+            Face { parts: vec![block(cfg, city, time.clone(), "00:00")], tip: format!("{city} {time}") }
+        }
+        "timer" => {
+            let (value, frac) = ctx.timer.map_or(("—".to_string(), 0.0), |(left, total)| (mmss(left), left as f32 / total.max(1) as f32));
+            Face { parts: styled(style, block(cfg, label, value.clone(), "00:00"), &[], 1.0, frac), tip: format!("Timer {value}") }
+        }
+        CHEVRON => Face {
+            parts: vec![Part::Glyph { style: cfg.hide.chevron_style.clone(), open: ctx.hide_open }],
+            tip: "Reveal or hide menu bar icons".into(),
         },
-        CHEVRON => Face { title: String::new(), pic: Pic::Img(widget::glyph(&cfg.hide.chevron_style, ctx.hide_open)) },
-        _ => dash(),
+        _ => dash(""),
     }
 }
 
-/// All enabled titles on one line (single-item mode).
-pub fn combined(cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> String {
-    cfg.bar.iter().map(|m| face(m, cfg, s, v, ctx).title).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("  ")
+/// Every enabled module side by side in one image (single-item mode).
+pub fn combined(cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face {
+    let faces: Vec<Face> = cfg.bar.iter().map(|m| face(m, cfg, s, v, ctx)).collect();
+    let tip = faces.iter().map(|f| f.tip.clone()).collect::<Vec<_>>().join(" · ");
+    let mut parts = vec![];
+    for (i, f) in faces.into_iter().enumerate() {
+        if i > 0 {
+            parts.push(Part::Separator);
+        }
+        parts.extend(f.parts);
+    }
+    if parts.is_empty() {
+        parts.push(Part::Glyph { style: "dots".into(), open: false });
+    }
+    Face { parts, tip }
 }
 
 /// Which status items exist for these settings, left to right.
@@ -222,18 +254,14 @@ pub fn item_modules(cfg: &Settings) -> Vec<String> {
 struct Item {
     module: String,
     tray: TrayIcon<Wry>,
-    title: String,
     picture: u64,
-    graph_at: Instant,
+    tip: String,
+    tip_at: Instant,
 }
 
 #[derive(Default)]
 pub struct Bar {
     items: Vec<Item>,
-}
-
-fn glyph() -> Image<'static> {
-    Image::from_bytes(include_bytes!("../icons/tray.png")).expect("embedded tray icon")
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -259,6 +287,14 @@ fn click_handler(module: String) -> impl Fn(&TrayIcon<Wry>, TrayIconEvent) + Sen
     }
 }
 
+fn face_for(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face {
+    if module == MAIN {
+        combined(cfg, s, v, ctx)
+    } else {
+        face(module, cfg, s, v, ctx)
+    }
+}
+
 /// Removes every status item and creates them again for `cfg`. Main thread.
 ///
 /// macOS puts the newest item leftmost, so items are created last to first. The first
@@ -269,74 +305,44 @@ pub fn rebuild(app: &AppHandle, bar: &mut Bar, cfg: &Settings, menu: &Menu<Wry>)
     }
     let modules = item_modules(cfg);
     let (snap, view, ctx) =
-        (Snapshot::default(), ping::View::default(), Ctx { clock: clock_text(cfg), hide_open: hide::is_active(), ..Ctx::default() });
+        (Snapshot::default(), ping::View::default(), Ctx { clock: clock(cfg), hide_open: hide::is_active(), ..Ctx::default() });
     for (i, module) in modules.iter().enumerate().rev() {
+        let f = face_for(module, cfg, &snap, &view, &ctx);
+        let img = widget::compose(&f.parts);
+        let key = hash(&img.rgba);
         let mut builder = TrayIconBuilder::with_id(format!("bar-{module}"))
-            .tooltip("Barwatch")
+            .tooltip(&f.tip)
             .show_menu_on_left_click(false)
-            .on_tray_icon_event(click_handler(module.clone()));
-        let (title, picture) = if module == MAIN {
-            builder = builder.icon_templated(glyph());
-            (String::new(), 0)
-        } else {
-            let f = face(module, cfg, &snap, &view, &ctx);
-            let key = match &f.pic {
-                Pic::Img(img) => hash(&img.rgba),
-                _ => 1,
-            };
-            if let Pic::Img(img) = f.pic {
-                builder = builder.icon_templated(Image::new_owned(img.rgba, img.w, img.h));
-            }
-            builder = builder.title(&f.title);
-            (f.title, key)
-        };
+            .on_tray_icon_event(click_handler(module.clone()))
+            .icon_templated(Image::new_owned(img.rgba, img.w, img.h));
         if i == 0 {
             builder = builder.menu(menu);
         }
         let tray = builder.build(app)?;
-        let graph_at = Instant::now().checked_sub(GRAPH_EVERY).unwrap_or_else(Instant::now);
-        bar.items.push(Item { module: module.clone(), tray, title, picture, graph_at });
+        bar.items.push(Item { module: module.clone(), tray, picture: key, tip: f.tip, tip_at: Instant::now() });
     }
     bar.items.reverse();
     Ok(())
 }
 
-/// Pushes fresh pictures and titles. Only touches an item when something changed.
+/// Pushes fresh widgets. Main thread (AppKit drawing and status item calls). Only touches an
+/// item when its picture changed.
 pub fn update(bar: &mut Bar, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) {
     for it in &mut bar.items {
-        let (title, pic) = if it.module == MAIN {
-            (combined(cfg, s, v, ctx), Pic::Glyph)
-        } else {
-            let f = face(&it.module, cfg, s, v, ctx);
-            (f.title, f.pic)
-        };
-        // Graphs are throttled; the chevron must follow the state at once.
-        if it.module == CHEVRON || it.graph_at.elapsed() >= GRAPH_EVERY {
-            let key = match &pic {
-                Pic::Img(img) => hash(&img.rgba),
-                Pic::Glyph => 0,
-                Pic::None => 1,
-            };
-            it.graph_at = Instant::now();
-            if key != it.picture {
-                let t0 = Instant::now();
-                let image = match pic {
-                    Pic::Img(img) => Some(Image::new_owned(img.rgba, img.w, img.h)),
-                    Pic::Glyph => Some(glyph()),
-                    Pic::None => None,
-                };
-                let _ = it.tray.set_icon_templated(image);
-                ICON_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-                ICON_N.fetch_add(1, Relaxed);
-                it.picture = key;
-            }
-        }
-        if it.title != title {
+        let f = face_for(&it.module, cfg, s, v, ctx);
+        let img = widget::compose(&f.parts);
+        let key = hash(&img.rgba);
+        if key != it.picture {
             let t0 = Instant::now();
-            let _ = it.tray.set_title(if title.is_empty() { None } else { Some(title.as_str()) });
-            TITLE_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-            TITLE_N.fetch_add(1, Relaxed);
-            it.title = title;
+            let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+            ICON_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            ICON_N.fetch_add(1, Relaxed);
+            it.picture = key;
+        }
+        if it.tip != f.tip && it.tip_at.elapsed() >= TIP_EVERY {
+            let _ = it.tray.set_tooltip(Some(f.tip.as_str()));
+            it.tip = f.tip;
+            it.tip_at = Instant::now();
         }
     }
 }
@@ -350,32 +356,27 @@ pub fn anchor(bar: &Bar) -> Option<tauri::Rect> {
 /// One line per status item with its on-screen rectangle (`BARWATCH_DEBUG=1`), the only way
 /// to check the layout without screen-recording permission.
 pub fn debug_rects(bar: &Bar) -> String {
-    let avg = |ns: &AtomicU64, n: &AtomicU64| ns.load(Relaxed) as f64 / n.load(Relaxed).max(1) as f64 / 1e6;
-    let timing = format!(
-        "set_icon {} calls avg {:.2} ms, set_title {} calls avg {:.2} ms",
-        ICON_N.load(Relaxed),
-        avg(&ICON_NS, &ICON_N),
-        TITLE_N.load(Relaxed),
-        avg(&TITLE_NS, &TITLE_N)
-    );
+    let avg = ICON_NS.load(Relaxed) as f64 / ICON_N.load(Relaxed).max(1) as f64 / 1e6;
     let items = bar
         .items
         .iter()
         .map(|it| {
             let r = it.tray.rect().ok().flatten().map_or("not on screen".to_string(), |r| format!("{:?} {:?}", r.position, r.size));
-            format!("{}: \"{}\" {r}", it.module, it.title)
+            format!("{}: \"{}\" {r}", it.module, it.tip)
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{timing}\n{items}")
+    format!("set_icon {} calls avg {avg:.2} ms\n{items}", ICON_N.load(Relaxed))
 }
 
-/// Shows `⏸` on the first text item while sampling is paused.
+/// Shows `paused` on the first value item while sampling is paused. Main thread.
 pub fn mark_paused(bar: &mut Bar) {
     if let Some(it) = bar.items.iter_mut().find(|i| i.module != CHEVRON) {
-        if it.title != "⏸" {
-            let _ = it.tray.set_title(Some("⏸"));
-            it.title = "⏸".into();
+        let img = widget::compose(&[Part::Value { text: "paused".into(), reserve: "paused" }]);
+        let key = hash(&img.rgba);
+        if key != it.picture {
+            let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+            it.picture = key;
         }
     }
 }
@@ -404,59 +405,91 @@ mod tests {
         }
     }
 
-    fn plain(s: String) -> String {
-        s.replace('\u{2007}', " ")
+    fn mini(label: &str, value: &str, reserve: &'static str) -> Part {
+        Part::Mini { label: label.into(), value: value.into(), reserve }
     }
 
     #[test]
-    fn titles_follow_settings() {
-        let (mut cfg, ctx) = (Settings::default(), Ctx::default());
-        assert_eq!(plain(combined(&cfg, &snap(), &view(Some(14.2)), &ctx)), "CPU 12%  RAM 50%   14ms");
-        cfg.bar_labels = false;
-        cfg.bar = vec!["net".into(), "ping".into(), "temp".into()];
-        assert_eq!(plain(combined(&cfg, &snap(), &view(Some(14.2)), &ctx)), "↓1.5K ↑  0B   14ms  52°");
+    fn default_widgets() {
+        let (cfg, ctx) = (Settings::default(), Ctx::default());
+        let cpu = face("cpu", &cfg, &snap(), &view(None), &ctx);
+        assert_eq!(cpu.parts[0], mini("CPU", "12%", "99%"));
+        assert!(matches!(cpu.parts[1], Part::Bars { .. }));
+        let mem = face("mem", &cfg, &snap(), &view(None), &ctx);
+        assert_eq!(mem.parts[0], mini("RAM", "50%", "99%"));
+        assert_eq!(mem.parts[1], Part::Capsule(0.5));
+        assert_eq!(mem.tip, "Memory 0.0 GB of 0.0 GB");
+        let net = face("net", &cfg, &snap(), &view(None), &ctx);
+        assert_eq!(net.parts, vec![Part::Rows { up: "0B".into(), down: "1.5K".into() }]);
+    }
+
+    #[test]
+    fn labels_off_gives_single_line_values() {
+        let cfg = Settings { bar_labels: false, ..Settings::default() };
+        let f = face("cpu", &cfg, &snap(), &view(None), &Ctx::default());
+        assert_eq!(f.parts[0], Part::Value { text: "12%".into(), reserve: "99%" });
     }
 
     #[test]
     fn ping_states() {
-        let cfg = Settings::default();
-        assert_eq!(ping_text(&cfg, &view(Some(250.0))).map(plain).as_deref(), Some("⚠ 250ms"));
+        let (cfg, ctx) = (Settings::default(), Ctx::default());
+        assert_eq!(ping_text(&cfg, &view(Some(250.0))).as_deref(), Some("⚠ 250ms"));
         assert_eq!(ping_text(&cfg, &view(None)).as_deref(), Some("offline"));
         assert_eq!(ping_text(&cfg, &ping::View::default()), None);
+        let slow = face("ping", &cfg, &snap(), &view(Some(250.0)), &ctx);
+        assert_eq!(slow.parts[0], mini("SLOW", "250ms", "99ms"));
+        let down = face("ping", &cfg, &snap(), &view(None), &ctx);
+        assert_eq!(down.parts[0], mini("OFFLINE", "—", "99ms"));
+        assert_eq!(face("ping", &cfg, &snap(), &view(Some(14.2)), &ctx).parts[0], mini("PING", "14ms", "99ms"));
     }
 
     #[test]
     fn missing_data_reads_as_dash() {
         let (cfg, ctx) = (Settings::default(), Ctx::default());
-        assert_eq!(face("batt", &cfg, &Snapshot::default(), &ping::View::default(), &ctx).title, "—");
-        assert_eq!(face("gpu", &cfg, &Snapshot::default(), &ping::View::default(), &ctx).title, "—");
-        assert_eq!(face("temp", &cfg, &Snapshot::default(), &ping::View::default(), &ctx).title, "—");
+        for m in ["batt", "gpu", "temp"] {
+            let f = face(m, &cfg, &Snapshot::default(), &ping::View::default(), &ctx);
+            assert!(f.parts.iter().any(|p| matches!(p, Part::Mini { value, .. } if value == "—")), "{m}: {:?}", f.parts);
+        }
     }
 
     #[test]
-    fn widget_styles_pick_the_picture() {
+    fn widget_styles_pick_the_parts() {
         let (mut cfg, ctx) = (Settings::default(), Ctx::default());
-        let is_img = |f: Face| matches!(f.pic, Pic::Img(_));
-        assert!(is_img(face("cpu", &cfg, &snap(), &view(None), &ctx)));
         cfg.widgets.insert("cpu".into(), "text".into());
-        assert!(matches!(face("cpu", &cfg, &snap(), &view(None), &ctx).pic, Pic::None));
-        // a style that needs history degrades to a gauge for a module without one
+        assert_eq!(face("cpu", &cfg, &snap(), &view(None), &ctx).parts.len(), 1);
+        cfg.widgets.insert("cpu".into(), "ring".into());
+        assert!(matches!(face("cpu", &cfg, &snap(), &view(None), &ctx).parts[0], Part::Ring(_)));
+        cfg.widgets.insert("cpu".into(), "line".into());
+        assert!(matches!(face("cpu", &cfg, &snap(), &view(None), &ctx).parts[1], Part::Line { .. }));
+        // a style that needs history degrades to a capsule for a module without one
         cfg.widgets.insert("mem".into(), "line".into());
-        assert!(is_img(face("mem", &cfg, &snap(), &view(None), &ctx)));
-        assert_eq!(style_of(&cfg, "disk"), "gauge");
+        assert!(matches!(face("mem", &cfg, &snap(), &view(None), &ctx).parts[1], Part::Capsule(_)));
+        cfg.widgets.insert("disk".into(), "bars".into());
+        assert!(matches!(face("disk", &cfg, &snap(), &view(None), &ctx).parts[1], Part::Capsule(_)));
+        assert_eq!(style_of(&cfg, "batt"), "gauge");
     }
 
     #[test]
-    fn timer_and_clock_faces() {
+    fn timer_clock_and_chevron_faces() {
         let cfg = Settings::default();
-        let ctx = Ctx { timer: Some((125, 300)), clock: "09:41".into(), ..Ctx::default() };
-        assert_eq!(face("timer", &cfg, &snap(), &view(None), &ctx).title, "2:05");
-        assert_eq!(face("clock", &cfg, &snap(), &view(None), &ctx).title, "09:41");
-        assert_eq!(face("timer", &cfg, &snap(), &view(None), &Ctx::default()).title, "");
-        let mut c = Settings { clocks: vec!["Europe/Berlin".into()], bar_labels: false, ..Settings::default() };
-        assert_eq!(clock_text(&c).len(), 5);
-        c.bar_labels = true;
-        assert!(clock_text(&c).starts_with("Berlin "));
+        let ctx = Ctx { timer: Some((125, 300)), clock: ("BERLIN".into(), "09:41".into()), ..Ctx::default() };
+        assert_eq!(face("timer", &cfg, &snap(), &view(None), &ctx).parts[1], mini("TIMER", "2:05", "00:00"));
+        assert_eq!(face("clock", &cfg, &snap(), &view(None), &ctx).parts[0], mini("BERLIN", "09:41", "00:00"));
+        assert_eq!(face("timer", &cfg, &snap(), &view(None), &Ctx::default()).parts[1], mini("TIMER", "—", "00:00"));
+        let c = Settings { clocks: vec!["Europe/Berlin".into()], ..Settings::default() };
+        let (label, time) = clock(&c);
+        assert_eq!((label.as_str(), time.len()), ("BERLIN", 5));
+        assert_eq!(face(CHEVRON, &cfg, &snap(), &view(None), &ctx).parts, vec![Part::Glyph { style: "chevron".into(), open: false }]);
+    }
+
+    #[test]
+    fn single_item_joins_modules() {
+        let (cfg, ctx) = (Settings::default(), Ctx::default());
+        let f = combined(&cfg, &snap(), &view(Some(14.2)), &ctx);
+        assert_eq!(f.parts.iter().filter(|p| **p == Part::Separator).count(), 2);
+        assert!(f.tip.contains("CPU 12%") && f.tip.contains("Ping 14ms"));
+        let empty = Settings { bar: vec![], ..Settings::default() };
+        assert!(!combined(&empty, &snap(), &view(None), &ctx).parts.is_empty());
     }
 
     #[test]

@@ -127,16 +127,21 @@ fn menu_rows(cfg: &Settings, s: &stats::Snapshot, v: &ping::View) -> Vec<String>
     ]
 }
 
-fn refresh(st: &AppState, cfg: &Settings, s: &stats::Snapshot, v: &ping::View, ctx: &bar::Ctx) {
-    bar::update(&mut lock(&st.bar), cfg, s, v, ctx);
+/// Menu rows are updated here; the status item widgets are drawn and pushed on the main thread.
+fn refresh(app: &AppHandle, st: &AppState, cfg: &Settings, s: Arc<stats::Snapshot>, v: ping::View, ctx: bar::Ctx) {
     if let Some(m) = st.menu.get() {
-        for ((item, last), text) in lock(&m.rows).iter_mut().zip(menu_rows(cfg, s, v)) {
+        for ((item, last), text) in lock(&m.rows).iter_mut().zip(menu_rows(cfg, &s, &v)) {
             if *last != text {
                 let _ = item.set_text(&text);
                 *last = text;
             }
         }
     }
+    let (a, cfg) = (app.clone(), cfg.clone());
+    let _ = app.run_on_main_thread(move || {
+        let st = a.state::<AppState>();
+        bar::update(&mut lock(&st.bar), &cfg, &s, &v, &ctx);
+    });
 }
 
 // ------------------------------------------------------------------ timer, keep-awake
@@ -250,15 +255,16 @@ fn spawn_sampler(app: AppHandle) {
                 let ui = st.ui_open.load(Relaxed) > 0;
                 let timer = timer_left(&st);
                 if cfg.paused {
-                    bar::mark_paused(&mut lock(&st.bar));
+                    let a2 = a.clone();
+                    let _ = a.run_on_main_thread(move || bar::mark_paused(&mut lock(&a2.state::<AppState>().bar)));
                 } else {
                     let has = |m: &str| cfg.bar.iter().any(|b| b == m);
                     let want = stats::Want { gpu: has("gpu"), battery: has("batt"), temps: has("temp"), detail: ui };
                     let snap = sampler.tick(&want);
                     *lock(&st.snap) = snap.clone();
                     let view = lock(&st.ping).view();
-                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock_text(&cfg) };
-                    refresh(&st, &cfg, &snap, &view, &ctx);
+                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
+                    refresh(&a, &st, &cfg, snap.clone(), view.clone(), ctx);
 
                     let now = history::unix_now();
                     let event = {
@@ -917,6 +923,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let data_dir = handle.path().app_config_dir()?;
             let cfg_path = data_dir.join("settings.json");
+            let first_run = !cfg_path.exists();
             let cfg = Settings::load(&cfg_path);
             let shared = Arc::new(Mutex::new(ping::Shared::default()));
             let tasks = ping::start(&shared, &cfg);
@@ -991,6 +998,11 @@ pub fn run() {
                     hide_post(&handle, hide::Mode::Hidden);
                     sync_mouse(&handle, &cfg.hide);
                 }
+            }
+            // First launch: write the defaults (so this happens once) and say hello.
+            if first_run && std::env::var_os("BARWATCH_NO_WELCOME").is_none() {
+                let _ = cfg.save(&st.cfg_path);
+                ui::welcome(&handle);
             }
             // `--show` opens the settings window right away (handy for CLI launches).
             if std::env::args().any(|a| a == "--show") {

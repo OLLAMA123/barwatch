@@ -1,8 +1,12 @@
-// Demo backend for previewing the UI in a plain browser: open index.html#mock (popover)
-// or index.html#mock-settings. Never active inside the app (window.__TAURI__ exists there).
+// Demo backend for previewing the UI in a plain browser: open index.html#mock (popover; also
+// #mock-net, #mock-proc, #mock-tools) or #mock-settings / #mock-welcome. Never active inside the
+// app (window.__TAURI__ exists there).
 (() => {
   if (window.__TAURI__ || !location.hash.startsWith("#mock")) return;
-  window.__VIEW = location.hash === "#mock-settings" ? "settings" : "popover";
+  const h = location.hash.slice(6);
+  window.__VIEW = h === "settings" || h === "welcome" ? "settings" : "popover";
+  if (h === "welcome") window.__WELCOME = true;
+  if (["net", "proc", "tools"].includes(h)) window.__TAB = h;
   let t = 0, cpu = 22, down = 4e5, up = 6e4;
   const H = { cpu: [], mem: [], gpu: [], down: [], up: [], p1: [], p2: [] };
   const push = (a, v) => { a.push(v); if (a.length > 90) a.shift(); };
@@ -62,5 +66,5 @@
     icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Barwatch 0.2.0\nmacOS 27.2.1",
     autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
   };
-  window.__TAURI__ = { core: { invoke: async (_, { cmd, args }) => (api[cmd] ? api[cmd](args || {}) : null) } };
+  window.__TAURI__ = { core: { invoke: async (name, a) => { const { cmd, args } = a || {}; return api[cmd || name] ? api[cmd || name](args || {}) : null; } } };
 })();

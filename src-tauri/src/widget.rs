@@ -1,13 +1,25 @@
-//! Tiny template-image renderer for the menu bar widgets. Pixels are black with an alpha
-//! channel, so macOS tints them for light and dark menu bars. No fonts, no dependencies:
-//! the text next to the picture is the status item's native title.
+//! Menu bar widgets. Each status item is ONE template image (black + alpha, so macOS tints it
+//! for light and dark menu bars) drawn with AppKit: the text is the system font, the shapes are
+//! anti-aliased, and every widget has a fixed width so the bar never jitters.
+//!
+//! A widget is a row of `Part`s: a two-line label/value block, a mini chart, a ring, a battery...
+//! Everything is laid out in points and drawn at 2x into an 18 pt high bitmap.
 
+use objc2::{rc::Retained, runtime::AnyObject, AnyThread};
+use objc2_app_kit::{
+    NSBezierPath, NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName,
+    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSKernAttributeName, NSLineCapStyle,
+    NSLineJoinStyle, NSStringDrawing,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
+
+/// Pixels per point.
+const S: f64 = 2.0;
 /// 18 pt at 2x: the height macOS draws status item images at.
 pub const H: u32 = 36;
-const COL_W: u32 = 2;
-const GAP: u32 = 1;
-const GRAPH_MAX: u32 = 26;
-const BASE_Y: u32 = 31;
+const GAP: f64 = 5.0 * S;
+const CHART_W: f64 = 18.0 * S;
+const COLS: usize = 12;
 
 pub struct Img {
     pub w: u32,
@@ -15,251 +27,530 @@ pub struct Img {
     pub rgba: Vec<u8>,
 }
 
-impl Img {
-    fn new(w: u32) -> Self {
-        Self { w, h: H, rgba: vec![0; (w * H * 4) as usize] }
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    /// Small caps label above a value. `reserve` is the widest value expected: the widget
+    /// never gets narrower than it, so the menu bar does not jump around.
+    Mini {
+        label: String,
+        value: String,
+        reserve: &'static str,
+    },
+    /// One line value, vertically centred.
+    Value {
+        text: String,
+        reserve: &'static str,
+    },
+    /// Two rows with an arrow and a rate each (network).
+    Rows {
+        up: String,
+        down: String,
+    },
+    Bars {
+        vals: Vec<f32>,
+        max: f32,
+    },
+    Line {
+        vals: Vec<f32>,
+        max: f32,
+    },
+    /// Filled clockwise from 12 o'clock.
+    Ring(f32),
+    /// Slim progress capsule.
+    Capsule(f32),
+    Battery {
+        frac: f32,
+        charging: bool,
+    },
+    /// 0..=4 bars.
+    Signal(u8),
+    /// Icon of the hide chevron: `chevron`, `arrow`, `dots` or `eye`.
+    Glyph {
+        style: String,
+        open: bool,
+    },
+    Separator,
+}
 
-    fn px(&mut self, x: u32, y: u32, alpha: u8) {
-        if x < self.w && y < self.h {
-            self.rgba[((y * self.w + x) * 4 + 3) as usize] = alpha;
+// ------------------------------------------------------------------ fonts and text
+
+struct Fonts {
+    label: Retained<NSFont>,
+    value: Retained<NSFont>,
+    single: Retained<NSFont>,
+    row: Retained<NSFont>,
+}
+
+fn fonts() -> Fonts {
+    // SAFETY: reading AppKit's global weight constants.
+    let (semibold, medium) = unsafe { (NSFontWeightSemibold, NSFontWeightMedium) };
+    Fonts {
+        label: NSFont::systemFontOfSize_weight(6.6 * S, semibold),
+        value: NSFont::monospacedDigitSystemFontOfSize_weight(10.6 * S, semibold),
+        single: NSFont::monospacedDigitSystemFontOfSize_weight(11.2 * S, semibold),
+        row: NSFont::monospacedDigitSystemFontOfSize_weight(8.7 * S, medium),
+    }
+}
+
+const LABEL_KERN: f64 = 0.55 * S;
+
+fn attrs(font: &NSFont, kern: f64) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let black = NSColor::blackColor();
+    let kern = NSNumber::new_f64(kern);
+    // SAFETY: the keys are AppKit's attribute-name constants and the values are the matching types.
+    unsafe {
+        NSDictionary::from_slices(
+            &[NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName],
+            &[font.as_ref(), (*black).as_ref(), (*kern).as_ref()],
+        )
+    }
+}
+
+fn text_w(s: &str, font: &NSFont, kern: f64) -> f64 {
+    // SAFETY: plain measurement call.
+    unsafe { NSString::from_str(s).sizeWithAttributes(Some(&attrs(font, kern))).width + kern }
+}
+
+/// Draws `s` with its baseline at `baseline` (pixels from the bottom) and left edge at `x`.
+fn text(s: &str, x: f64, baseline: f64, font: &NSFont, kern: f64) {
+    // `drawAtPoint` puts the bottom of the line box (descender included) at the point.
+    let origin = NSPoint::new(x, baseline + font.descender());
+    // SAFETY: drawing into the current bitmap context set up by `render`.
+    unsafe { NSString::from_str(s).drawAtPoint_withAttributes(origin, Some(&attrs(font, kern))) };
+}
+
+// ------------------------------------------------------------------ shapes
+
+fn ink(alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithWhite_alpha(0.0, alpha)
+}
+
+fn rrect(x: f64, y: f64, w: f64, h: f64, r: f64) -> Retained<NSBezierPath> {
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), r, r)
+}
+
+fn fill_rrect(x: f64, y: f64, w: f64, h: f64, r: f64, alpha: f64) {
+    ink(alpha).setFill();
+    rrect(x, y, w, h, r.min(w / 2.0).min(h / 2.0)).fill();
+}
+
+fn disc(cx: f64, cy: f64, r: f64, alpha: f64) {
+    ink(alpha).setFill();
+    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(cx - r, cy - r), NSSize::new(2.0 * r, 2.0 * r))).fill();
+}
+
+fn stroke(path: &NSBezierPath, width: f64, alpha: f64) {
+    ink(alpha).setStroke();
+    path.setLineWidth(width);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    path.stroke();
+}
+
+fn polyline(points: &[(f64, f64)]) -> Retained<NSBezierPath> {
+    let p = NSBezierPath::bezierPath();
+    for (i, (x, y)) in points.iter().enumerate() {
+        let pt = NSPoint::new(*x, *y);
+        if i == 0 {
+            p.moveToPoint(pt);
+        } else {
+            p.lineToPoint(pt);
         }
     }
+    p
+}
 
-    fn pen(&mut self, x: i32, y: i32, alpha: u8) {
-        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            if x + dx >= 0 && y + dy >= 0 {
-                self.px((x + dx) as u32, (y + dy) as u32, alpha);
+/// Scale a 0..=1 value into the chart's height; empty history draws a flat line.
+fn level(v: f32, max: f32) -> f64 {
+    let max = if max.is_finite() && max > 0.0 { max } else { 1.0 };
+    let v = if v.is_finite() { v } else { 0.0 };
+    (v / max).clamp(0.0, 1.0) as f64
+}
+
+fn newest(vals: &[f32], n: usize) -> &[f32] {
+    &vals[vals.len().saturating_sub(n)..]
+}
+
+// ------------------------------------------------------------------ parts
+
+fn part_width(p: &Part, f: &Fonts) -> f64 {
+    match p {
+        Part::Mini { label, value, reserve } => {
+            text_w(label, &f.label, LABEL_KERN).max(text_w(value, &f.value, 0.0)).max(text_w(reserve, &f.value, 0.0)).ceil()
+        }
+        Part::Value { text, reserve } => text_w(text, &f.single, 0.0).max(text_w(reserve, &f.single, 0.0)).ceil(),
+        Part::Rows { up, down } => {
+            let arrow = text_w("↓", &f.row, 0.0);
+            (arrow + 2.0 * S + text_w(up, &f.row, 0.0).max(text_w(down, &f.row, 0.0)).max(text_w("999M", &f.row, 0.0))).ceil()
+        }
+        Part::Bars { .. } | Part::Line { .. } | Part::Capsule(_) => CHART_W,
+        Part::Ring(_) => 15.0 * S,
+        Part::Battery { .. } => 21.0 * S,
+        Part::Signal(_) => 15.0 * S,
+        Part::Glyph { .. } => 18.0 * S,
+        Part::Separator => 1.0 * S,
+    }
+}
+
+fn draw_part(p: &Part, x: f64, f: &Fonts) {
+    let mid = H as f64 / 2.0;
+    match p {
+        Part::Mini { label, value, .. } => {
+            let (cap_l, cap_v) = (f.label.capHeight(), f.value.capHeight());
+            text(label, x, H as f64 - 3.0 * S / 2.0 - cap_l, &f.label, LABEL_KERN);
+            text(value, x, 4.0 + 0.0 * cap_v, &f.value, 0.0);
+        }
+        Part::Value { text: t, .. } => text(t, x, (H as f64 - f.single.capHeight()) / 2.0, &f.single, 0.0),
+        Part::Rows { up, down } => {
+            let cap = f.row.capHeight();
+            let arrow_w = text_w("↓", &f.row, 0.0);
+            text("↑", x, H as f64 - 3.0 - cap, &f.row, 0.0);
+            text(up, x + arrow_w + 2.0 * S, H as f64 - 3.0 - cap, &f.row, 0.0);
+            text("↓", x, 3.5, &f.row, 0.0);
+            text(down, x + arrow_w + 2.0 * S, 3.5, &f.row, 0.0);
+        }
+        Part::Bars { vals, max } => {
+            let shown = newest(vals, COLS);
+            let first = COLS - shown.len();
+            let (base, tall) = (5.0, 26.0);
+            for i in 0..COLS {
+                let (bx, v) = (x + i as f64 * 3.0, if i < first { 0.0 } else { level(shown[i - first], *max) });
+                let alpha = 0.40 + 0.60 * i as f64 / (COLS - 1) as f64;
+                fill_rrect(bx, base, 2.0, (tall * v).max(3.0), 1.0, alpha);
             }
         }
-    }
-
-    /// Bresenham line with a 2 px pen.
-    fn segment(&mut self, (mut x0, mut y0): (i32, i32), (x1, y1): (i32, i32), alpha: u8) {
-        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
-        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
-        let mut err = dx + dy;
-        loop {
-            self.pen(x0, y0, alpha);
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
+        Part::Line { vals, max } => {
+            let shown = newest(vals, COLS * 2);
+            let n = shown.len().max(2);
+            let (base, tall, w) = (6.0, 22.0, CHART_W - 4.0);
+            let pts: Vec<(f64, f64)> = if shown.len() < 2 {
+                vec![(x + 2.0, base), (x + 2.0 + w, base)]
+            } else {
+                shown.iter().enumerate().map(|(i, v)| (x + 2.0 + w * i as f64 / (n - 1) as f64, base + tall * level(*v, *max))).collect()
+            };
+            // area under the line, then the line, then a dot on the newest sample
+            let area = polyline(&pts);
+            let (last, first_pt) = (pts[pts.len() - 1], pts[0]);
+            area.lineToPoint(NSPoint::new(last.0, base - 1.0));
+            area.lineToPoint(NSPoint::new(first_pt.0, base - 1.0));
+            area.closePath();
+            ink(0.22).setFill();
+            area.fill();
+            stroke(&polyline(&pts), 2.2, 1.0);
+            disc(last.0, last.1, 2.2, 1.0);
+        }
+        Part::Ring(frac) => {
+            let (cx, r, lw) = (x + 7.5 * S, 6.2 * S, 3.0);
+            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            let track = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(cx - r, mid - r), NSSize::new(2.0 * r, 2.0 * r)));
+            stroke(&track, lw, 0.26);
+            if frac >= 0.995 {
+                stroke(&track, lw, 1.0);
+            } else if frac > 0.0 {
+                let arc = NSBezierPath::bezierPath();
+                arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
+                    NSPoint::new(cx, mid),
+                    r,
+                    90.0,
+                    90.0 - 360.0 * frac,
+                    true,
+                );
+                stroke(&arc, lw, 1.0);
             }
         }
-    }
-
-    fn disc(&mut self, cx: i32, cy: i32, r: f32, alpha: u8) {
-        for y in 0..self.h as i32 {
-            for x in 0..self.w as i32 {
-                let (dx, dy) = (x as f32 + 0.5 - cx as f32, y as f32 + 0.5 - cy as f32);
-                let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-                if cover > 0.0 {
-                    self.px(x as u32, y as u32, (cover * alpha as f32) as u8);
+        Part::Capsule(frac) => {
+            let (h, y) = (4.6 * S, mid - 2.3 * S);
+            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            fill_rrect(x, y, CHART_W, h, h / 2.0, 0.26);
+            if frac > 0.0 {
+                fill_rrect(x, y, (CHART_W * frac).max(h), h, h / 2.0, 1.0);
+            }
+        }
+        Part::Battery { frac, charging } => {
+            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            let (bw, bh) = (18.0 * S, 9.0 * S);
+            let (bx, by) = (x + 0.6, mid - bh / 2.0);
+            stroke(&rrect(bx + 0.6, by + 0.6, bw - 1.2, bh - 1.2, 2.6 * S / 2.0 + 1.0), 1.5, 0.9);
+            fill_rrect(bx + bw + 0.4, mid - 1.8 * S, 1.5 * S, 3.6 * S, 1.0, 0.9);
+            let inner = bw - 2.0 * 2.6;
+            if frac > 0.0 {
+                fill_rrect(bx + 2.6, by + 2.6, (inner * frac).max(3.0), bh - 5.2, 1.6, 1.0);
+            }
+            if *charging {
+                let bolt = polyline(&[
+                    (bx + 11.4, by + bh - 1.6),
+                    (bx + 6.2, by + 4.9),
+                    (bx + 9.6, by + 4.9),
+                    (bx + 8.2, by + 1.6),
+                    (bx + 13.6, by + 7.6),
+                    (bx + 10.0, by + 7.6),
+                ]);
+                bolt.closePath();
+                if let Some(ctx) = NSGraphicsContext::currentContext() {
+                    ctx.setCompositingOperation(NSCompositingOperation::DestinationOut);
+                    bolt.setLineWidth(3.0);
+                    bolt.setLineJoinStyle(NSLineJoinStyle::Round);
+                    ink(1.0).setStroke();
+                    bolt.stroke();
+                    bolt.fill();
+                    ctx.setCompositingOperation(NSCompositingOperation::SourceOver);
                 }
+                ink(1.0).setFill();
+                bolt.fill();
             }
         }
-    }
-
-    fn rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, alpha: u8) {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                self.px(x, y, alpha);
+        Part::Signal(bars) => {
+            for i in 0..4usize {
+                let h = (4.5 + 3.0 * i as f64) * S;
+                fill_rrect(x + i as f64 * 4.0 * S, mid - 7.5 * S, 3.0 * S, h, 1.2, if (i as u8) < *bars { 1.0 } else { 0.26 });
             }
         }
-    }
-}
-
-/// Histogram of the newest `cols` samples, newest on the right. `0..=max` maps to the full
-/// graph height; every column is at least 2 px so an idle graph still reads as a line.
-pub fn bars(samples: &[f32], max: f32, cols: u32) -> Img {
-    let mut img = Img::new(cols * (COL_W + GAP) - GAP);
-    let max = if max.is_finite() && max > 0.0 { max } else { 1.0 };
-    let shown = &samples[samples.len().saturating_sub(cols as usize)..];
-    let first = cols as usize - shown.len();
-    for (i, v) in shown.iter().enumerate() {
-        let v = if v.is_finite() { *v } else { 0.0 };
-        let h = (((v / max).clamp(0.0, 1.0) * GRAPH_MAX as f32).round() as u32).max(2);
-        let x = (first + i) as u32 * (COL_W + GAP);
-        // Older samples fade a little so the newest column stands out.
-        let alpha = 150 + (105 * (first + i) as u32 / cols.max(1)) as u8;
-        img.rect(x, BASE_Y - h, x + COL_W, BASE_Y, alpha);
-    }
-    img
-}
-
-/// Horizontal fill gauge (memory, disk, battery). `nub` adds the battery terminal.
-pub fn gauge(frac: f32, nub: bool) -> Img {
-    let mut img = Img::new(if nub { 42 } else { 38 });
-    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
-    let (top, bottom, right) = (9, 27, 38);
-    img.rect(0, top, right, top + 2, 255);
-    img.rect(0, bottom - 2, right, bottom, 255);
-    img.rect(0, top, 2, bottom, 255);
-    img.rect(right - 2, top, right, bottom, 255);
-    if nub {
-        img.rect(right, 14, right + 4, 22, 255);
-    }
-    let inner = right - 8;
-    img.rect(4, top + 4, 4 + (inner as f32 * frac).round() as u32, bottom - 4, 255);
-    img
-}
-
-/// Sparkline through the newest `cols` samples (2 px pen), same scale as `bars`.
-pub fn line(samples: &[f32], max: f32, cols: u32) -> Img {
-    let mut img = Img::new(cols * (COL_W + GAP) - GAP);
-    let max = if max.is_finite() && max > 0.0 { max } else { 1.0 };
-    let shown = &samples[samples.len().saturating_sub(cols as usize)..];
-    let first = cols as usize - shown.len();
-    let mut prev: Option<(i32, i32)> = None;
-    for (i, v) in shown.iter().enumerate() {
-        let v = if v.is_finite() { *v } else { 0.0 };
-        let h = ((v / max).clamp(0.0, 1.0) * GRAPH_MAX as f32).round() as i32;
-        let p = (((first + i) as u32 * (COL_W + GAP) + 1) as i32, BASE_Y as i32 - 1 - h);
-        img.segment(prev.unwrap_or(p), p, 255);
-        prev = Some(p);
-    }
-    img
-}
-
-/// Circular gauge, filled clockwise from 12 o'clock; the unfilled part stays faintly visible.
-pub fn ring(frac: f32) -> Img {
-    let mut img = Img::new(H);
-    let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 };
-    let (c, r_out, r_in) = (H as f32 / 2.0, 16.0f32, 11.0f32);
-    for y in 0..H {
-        for x in 0..H {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let r = (dx * dx + dy * dy).sqrt();
-            let cover = (r_out - r + 0.5).clamp(0.0, 1.0) * (r - r_in + 0.5).clamp(0.0, 1.0);
-            if cover <= 0.0 {
-                continue;
-            }
-            let mut theta = dx.atan2(-dy);
-            if theta < 0.0 {
-                theta += std::f32::consts::TAU;
-            }
-            let strength = if theta <= frac * std::f32::consts::TAU { 255.0 } else { 70.0 };
-            img.px(x, y, (cover * strength) as u8);
-        }
-    }
-    img
-}
-
-/// Four ascending signal bars, `bars` of them filled (Wi-Fi).
-pub fn signal(bars: u8) -> Img {
-    let mut img = Img::new(33);
-    for i in 0..4u32 {
-        let h = 8 + 6 * i;
-        img.rect(i * 9, BASE_Y - h, i * 9 + 6, BASE_Y, if (i as u8) < bars { 255 } else { 70 });
-    }
-    img
-}
-
-/// Icon for the hide/reveal status item. `open` = icons are currently revealed.
-pub fn glyph(style: &str, open: bool) -> Img {
-    let mut img = Img::new(H);
-    let flip = |x: i32| if open { H as i32 - 1 - x } else { x };
-    match style {
-        "arrow" => {
-            img.segment((flip(6), 18), (flip(30), 18), 255);
-            img.segment((flip(6), 18), (flip(15), 9), 255);
-            img.segment((flip(6), 18), (flip(15), 27), 255);
-        }
-        "dots" => {
-            for cx in [8, 18, 28] {
-                img.disc(cx, 18, if open { 3.0 } else { 4.0 }, if open { 130 } else { 255 });
-            }
-        }
-        "eye" => {
-            for y in 0..H {
-                for x in 0..H {
-                    let (dx, dy) = ((x as f32 + 0.5 - 18.0) / 15.0, (y as f32 + 0.5 - 18.0) / 8.0);
-                    let e = (dx * dx + dy * dy).sqrt();
-                    if (0.78..=1.0).contains(&e) {
-                        img.px(x, y, 255);
+        Part::Glyph { style, open } => {
+            let flip = |px: f64| if *open { 18.0 * S - px } else { px };
+            let pt = |px: f64, py: f64| NSPoint::new(x + flip(px * S), py * S);
+            match style.as_str() {
+                "arrow" => {
+                    let line = polyline(&[(x + flip(3.0 * S), mid), (x + flip(15.0 * S), mid)]);
+                    stroke(&line, 2.6, 1.0);
+                    let head = NSBezierPath::bezierPath();
+                    head.moveToPoint(pt(7.0, 13.5));
+                    head.lineToPoint(pt(3.0, 9.0));
+                    head.lineToPoint(pt(7.0, 4.5));
+                    stroke(&head, 2.6, 1.0);
+                }
+                "dots" => {
+                    for (i, cx) in [4.5, 9.0, 13.5].into_iter().enumerate() {
+                        let big = if *open { i == 2 } else { i == 0 };
+                        disc(x + cx * S, mid, if big { 2.1 * S } else { 1.5 * S }, if big { 1.0 } else { 0.55 });
+                    }
+                }
+                "eye" => {
+                    let eye = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                        NSPoint::new(x + 2.0 * S, mid - 4.4 * S),
+                        NSSize::new(14.0 * S, 8.8 * S),
+                    ));
+                    stroke(&eye, 2.4, 1.0);
+                    disc(x + 9.0 * S, mid, 2.3 * S, 1.0);
+                    if !*open {
+                        stroke(&polyline(&[(x + 3.0 * S, mid - 7.0 * S), (x + 15.0 * S, mid + 7.0 * S)]), 2.6, 1.0);
+                    }
+                }
+                _ => {
+                    for off in [0.0, 5.0] {
+                        let c = NSBezierPath::bezierPath();
+                        c.moveToPoint(pt(8.0 + off - 1.5, 13.5));
+                        c.lineToPoint(pt(3.5 + off - 1.5, 9.0));
+                        c.lineToPoint(pt(8.0 + off - 1.5, 4.5));
+                        stroke(&c, 3.0, if off == 0.0 { 1.0 } else { 0.55 });
                     }
                 }
             }
-            img.disc(18, 18, 4.0, 255);
-            if !open {
-                img.segment((7, 29), (29, 7), 255);
-            }
         }
-        _ => {
-            // two chevrons: « when hidden, » when revealed
-            for off in [0, 10] {
-                img.segment((flip(14 + off), 8), (flip(5 + off), 18), 255);
-                img.segment((flip(5 + off), 18), (flip(14 + off), 28), 255);
-            }
+        Part::Separator => fill_rrect(x, mid - 5.0 * S, 1.0, 10.0 * S, 0.5, 0.28),
+    }
+}
+
+/// Lays the parts out left to right and draws them into one template image.
+pub fn compose(parts: &[Part]) -> Img {
+    let f = fonts();
+    let widths: Vec<f64> = parts.iter().map(|p| part_width(p, &f)).collect();
+    let gaps = |i: usize| {
+        if i == 0 {
+            0.0
+        } else if matches!(parts[i], Part::Separator) || matches!(parts[i - 1], Part::Separator) {
+            GAP * 0.8
+        } else {
+            GAP
+        }
+    };
+    let total: f64 = widths.iter().sum::<f64>() + (0..parts.len()).map(gaps).sum::<f64>();
+    let w = total.ceil().max(2.0) as usize;
+    render(w, |_| {
+        let mut x = 0.0;
+        for (i, p) in parts.iter().enumerate() {
+            x += gaps(i);
+            draw_part(p, x, &f);
+            x += widths[i];
+        }
+    })
+}
+
+fn render(w: usize, draw: impl FnOnce(&NSGraphicsContext)) -> Img {
+    let h = H as usize;
+    // SAFETY: standard RGBA bitmap; the buffer is owned by the rep and zeroed before drawing.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w as isize,
+            h as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    };
+    let Some(rep) = rep else { return Img { w: w as u32, h: H, rgba: vec![0; w * h * 4] } };
+    let stride = rep.bytesPerRow() as usize;
+    // SAFETY: `bitmapData` points at `stride * h` bytes owned by `rep`.
+    unsafe { std::ptr::write_bytes(rep.bitmapData(), 0, stride * h) };
+    if let Some(ctx) = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep) {
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        draw(&ctx);
+        ctx.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+    }
+    // AppKit's rows are top-down; copy the alpha channel and keep the ink black.
+    let mut rgba = vec![0u8; w * h * 4];
+    // SAFETY: reading the bytes written above, row by row within `stride`.
+    let src = unsafe { std::slice::from_raw_parts(rep.bitmapData(), stride * h) };
+    for y in 0..h {
+        for x in 0..w {
+            rgba[(y * w + x) * 4 + 3] = src[y * stride + x * 4 + 3];
         }
     }
-    img
+    Img { w: w as u32, h: H, rgba }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn alpha_at(i: &Img, x: u32, y: u32) -> u8 {
-        i.rgba[((y * i.w + x) * 4 + 3) as usize]
+    fn alpha_sum(i: &Img) -> u64 {
+        i.rgba.chunks(4).map(|p| p[3] as u64).sum()
+    }
+
+    fn mini(value: &str) -> Part {
+        Part::Mini { label: "CPU".into(), value: value.into(), reserve: "99%" }
     }
 
     #[test]
-    fn bars_scale_and_clamp() {
-        let img = bars(&[0.0, 50.0, 100.0, 500.0], 100.0, 4);
-        assert_eq!((img.w, img.h), (11, H));
-        assert_eq!(img.rgba.len(), (img.w * img.h * 4) as usize);
-        let height = |x| (0..H).filter(|y| alpha_at(&img, x, *y) > 0).count() as u32;
-        assert_eq!(height(0), 2); // idle minimum
-        assert_eq!(height(3), 13); // half scale
-        assert_eq!(height(6), GRAPH_MAX); // full
-        assert_eq!(height(9), GRAPH_MAX); // clamped
+    fn width_is_stable_across_values() {
+        // The reserve string keeps the widget from changing width as the value changes.
+        let widths: Vec<u32> = ["5%", "42%", "99%", "100"].iter().map(|v| compose(&[mini(v)]).w).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]), "{widths:?}");
+        assert_eq!(compose(&[mini("7%")]).h, H);
     }
 
     #[test]
-    fn bars_pad_short_history_and_survive_garbage() {
-        let img = bars(&[f32::NAN, 10.0], 0.0, 12);
-        assert_eq!(img.w, 12 * 3 - 1);
-        assert_eq!(alpha_at(&img, 0, BASE_Y - 1), 0); // padded columns stay empty
-        assert!(alpha_at(&img, 10 * 3, BASE_Y - 1) > 0);
+    fn every_part_draws_something() {
+        let parts = vec![
+            mini("42%"),
+            Part::Value { text: "14ms".into(), reserve: "99ms" },
+            Part::Rows { up: "30K".into(), down: "1.2M".into() },
+            Part::Bars { vals: vec![10.0, 50.0, 90.0], max: 100.0 },
+            Part::Line { vals: vec![10.0, 50.0, 20.0, 90.0], max: 100.0 },
+            Part::Ring(0.5),
+            Part::Capsule(0.4),
+            Part::Battery { frac: 0.7, charging: true },
+            Part::Signal(3),
+            Part::Glyph { style: "chevron".into(), open: false },
+            Part::Glyph { style: "eye".into(), open: true },
+            Part::Separator,
+        ];
+        for p in &parts {
+            let img = compose(std::slice::from_ref(p));
+            assert!(alpha_sum(&img) > 0, "{p:?} drew nothing");
+            assert!(img.w >= 2 && img.rgba.len() == (img.w * img.h * 4) as usize);
+        }
     }
 
     #[test]
-    fn gauge_fill_tracks_fraction() {
-        let filled = |f| {
-            let g = gauge(f, true);
-            (0..g.w).filter(|x| alpha_at(&g, *x, 18) > 0 && *x >= 4 && *x < 34).count()
-        };
-        assert_eq!(filled(0.0), 0);
-        assert_eq!(filled(1.0), 30);
-        assert_eq!(filled(0.5), 15);
-        assert_eq!(gauge(f32::NAN, false).w, 38);
+    fn rings_and_capsules_track_their_value() {
+        assert!(alpha_sum(&compose(&[Part::Ring(0.9)])) > alpha_sum(&compose(&[Part::Ring(0.1)])));
+        assert!(alpha_sum(&compose(&[Part::Capsule(1.0)])) > alpha_sum(&compose(&[Part::Capsule(0.1)])));
+        // garbage in, picture out
+        assert!(alpha_sum(&compose(&[Part::Ring(f32::NAN), Part::Bars { vals: vec![f32::NAN], max: 0.0 }])) > 0);
     }
 
     #[test]
-    fn line_ring_signal_and_glyphs() {
-        let l = line(&[0.0, 50.0, 100.0], 100.0, 6);
-        assert_eq!((l.w, l.h), (17, H));
-        assert!(l.rgba.chunks(4).any(|p| p[3] > 0));
-        let r = ring(0.5);
-        assert_eq!((r.w, r.h), (H, H));
-        assert!(alpha_at(&r, 33, 18) > 200, "right side is the filled half");
-        assert!(alpha_at(&r, 2, 18) < 100 && alpha_at(&r, 2, 18) > 0, "left side is the faint track");
-        assert_eq!(alpha_at(&r, 18, 18), 0, "hole in the middle");
-        let s = signal(2);
-        assert!(alpha_at(&s, 3, BASE_Y - 2) == 255 && alpha_at(&s, 3 * 9 + 3, BASE_Y - 2) == 70);
-        for style in ["chevron", "arrow", "dots", "eye"] {
-            let (a, b) = (glyph(style, false), glyph(style, true));
-            assert!(a.rgba.chunks(4).any(|p| p[3] > 0), "{style} draws something");
-            assert_ne!(a.rgba, b.rgba, "{style} differs when open");
+    fn glyph_changes_with_state() {
+        for s in ["chevron", "arrow", "dots", "eye"] {
+            let (a, b) =
+                (compose(&[Part::Glyph { style: s.into(), open: false }]), compose(&[Part::Glyph { style: s.into(), open: true }]));
+            assert_ne!(a.rgba, b.rgba, "{s}");
+        }
+    }
+
+    /// `cargo test -- --ignored --nocapture gallery` writes PNGs of every widget (black on light,
+    /// white on dark) so the artwork can be looked at without a screen.
+    #[test]
+    #[ignore]
+    fn gallery() {
+        let hist: Vec<f32> = (0..20).map(|i| 30.0 + 25.0 * ((i as f32) * 0.7).sin() + i as f32).collect();
+        let rows: Vec<(&str, Vec<Part>)> = vec![
+            ("cpu bars", vec![mini("42%"), Part::Bars { vals: hist.clone(), max: 100.0 }]),
+            ("cpu line", vec![mini("42%"), Part::Line { vals: hist.clone(), max: 100.0 }]),
+            ("cpu text", vec![mini("42%")]),
+            ("ram gauge", vec![Part::Mini { label: "RAM".into(), value: "63%".into(), reserve: "99%" }, Part::Capsule(0.63)]),
+            ("cpu ring", vec![Part::Ring(0.42), mini("42%")]),
+            ("no label", vec![Part::Value { text: "42%".into(), reserve: "99%" }, Part::Bars { vals: hist.clone(), max: 100.0 }]),
+            ("net", vec![Part::Rows { up: "30K".into(), down: "1.2M".into() }]),
+            ("net bars", vec![Part::Rows { up: "30K".into(), down: "1.2M".into() }, Part::Bars { vals: hist.clone(), max: 100.0 }]),
+            (
+                "ping",
+                vec![
+                    Part::Mini { label: "PING".into(), value: "14ms".into(), reserve: "99ms" },
+                    Part::Bars { vals: hist.clone(), max: 100.0 },
+                ],
+            ),
+            ("battery", vec![Part::Battery { frac: 0.72, charging: false }, Part::Value { text: "72%".into(), reserve: "99%" }]),
+            ("charging", vec![Part::Battery { frac: 0.34, charging: true }, Part::Value { text: "34%".into(), reserve: "99%" }]),
+            ("wifi", vec![Part::Signal(3), Part::Mini { label: "WI-FI".into(), value: "-63".into(), reserve: "-99" }]),
+            ("temp", vec![Part::Mini { label: "TEMP".into(), value: "67°".into(), reserve: "99°" }, Part::Capsule(0.6)]),
+            ("clock", vec![Part::Mini { label: "BERLIN".into(), value: "00:11".into(), reserve: "00:00" }]),
+            ("timer", vec![Part::Ring(0.6), Part::Mini { label: "TIMER".into(), value: "14:59".into(), reserve: "00:00" }]),
+            ("chevron", vec![Part::Glyph { style: "chevron".into(), open: false }, Part::Glyph { style: "chevron".into(), open: true }]),
+            (
+                "arrow/dots/eye",
+                vec![
+                    Part::Glyph { style: "arrow".into(), open: false },
+                    Part::Glyph { style: "dots".into(), open: false },
+                    Part::Glyph { style: "eye".into(), open: false },
+                    Part::Glyph { style: "eye".into(), open: true },
+                ],
+            ),
+            (
+                "single item",
+                vec![
+                    mini("42%"),
+                    Part::Separator,
+                    Part::Mini { label: "RAM".into(), value: "63%".into(), reserve: "99%" },
+                    Part::Separator,
+                    Part::Mini { label: "PING".into(), value: "14ms".into(), reserve: "99ms" },
+                ],
+            ),
+        ];
+        let imgs: Vec<Img> = rows.iter().map(|(_, p)| compose(p)).collect();
+        let (zoom, pad, row_h) = (3usize, 14usize, (H as usize) * 3 + 14);
+        let width = imgs.iter().map(|i| i.w as usize * zoom).max().unwrap_or(0) + 2 * pad;
+        for (name, bg, fg) in [("light", [236u8, 236, 240], 0u8), ("dark", [40, 40, 44], 255u8)] {
+            let height = row_h * imgs.len() + pad;
+            let mut px = vec![0u8; width * height * 3];
+            for chunk in px.chunks_mut(3) {
+                chunk.copy_from_slice(&bg);
+            }
+            for (r, img) in imgs.iter().enumerate() {
+                for y in 0..img.h as usize * zoom {
+                    for x in 0..img.w as usize * zoom {
+                        let a = img.rgba[((y / zoom) * img.w as usize + x / zoom) * 4 + 3] as u32;
+                        let o = ((pad + r * row_h + y) * width + pad + x) * 3;
+                        for c in 0..3 {
+                            px[o + c] = ((bg[c] as u32 * (255 - a) + fg as u32 * a) / 255) as u8;
+                        }
+                    }
+                }
+            }
+            let path = std::env::temp_dir().join(format!("barwatch-widgets-{name}.png"));
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), width as u32, height as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&px).unwrap();
+            println!("wrote {}", path.display());
         }
     }
 }

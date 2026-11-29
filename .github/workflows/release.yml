@@ -1,5 +1,8 @@
 name: Release
 
+# Builds a universal (Apple Silicon + Intel) Barwatch.app, packs it into a styled disk image and
+# publishes it as a GitHub release. Run it from the Actions tab ("Run workflow") or push a tag
+# like v0.2.0. The release is named after the version in src-tauri/tauri.conf.json.
 on:
   push:
     tags: ["v*"]
@@ -9,7 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  release:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -22,17 +25,54 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
-      - uses: tauri-apps/tauri-action@v0
+      - run: npm ci
+
+      - name: Build the app (universal, ad-hoc signed)
+        run: npx tauri build --target universal-apple-darwin --bundles app
+
+      - name: Verify the app
+        run: |
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Barwatch.app"
+          bin="$app/Contents/MacOS/barwatch"
+          archs="$(lipo -archs "$bin")"; echo "architectures: $archs"
+          case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "not universal" >&2; exit 1;; esac
+          codesign --verify --deep --strict --verbose=2 "$app"
+          "$bin" --version
+          echo "APP=$app" >> "$GITHUB_ENV"
+
+      - name: Build the disk image
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet dmgbuild
+          PATH="$RUNNER_TEMP/venv/bin:$PATH" scripts/make-dmg.sh "$APP" dist
+
+      - name: Check the disk image
+        run: |
+          dmg="$(ls dist/Barwatch-*-macOS.dmg)"
+          mnt="$(hdiutil attach "$dmg" -nobrowse -readonly | awk -F'\t' '/\/Volumes\//{print $NF}')"
+          ls -la "$mnt"
+          test -d "$mnt/Barwatch.app" && test -L "$mnt/Applications"
+          codesign --verify --deep --strict "$mnt/Barwatch.app"
+          hdiutil detach "$mnt"
+
+      - name: Publish the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Add these repository secrets to sign and notarize the build:
-          # APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
-          # APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
-        with:
-          tagName: v__VERSION__
-          releaseName: Barwatch v__VERSION__
-          releaseBody: See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md).
-          releaseDraft: false
-          prerelease: false
-          args: --target universal-apple-darwin
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          tag="v$version"
+          {
+            echo "Download **Barwatch-$version-macOS.dmg**, open it and drag Barwatch to Applications."
+            echo
+            echo "This build is ad-hoc signed, not notarized. On first launch macOS asks you to confirm:"
+            echo "open **System Settings > Privacy & Security** and click **Open Anyway**, or run"
+            echo '`xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.'
+            echo
+            awk -v v="$version" '$0 == "## " v {f=1; next} /^## / {f=0} f' CHANGELOG.md
+          } > notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            gh release edit "$tag" --notes-file notes.md
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "Barwatch $version" --notes-file notes.md
+          fi

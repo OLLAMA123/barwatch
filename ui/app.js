@@ -1,8 +1,8 @@
 "use strict";
 (() => {
   const VIEW = window.__VIEW === "settings" ? "settings" : "popover";
-  const HIST = 90;
   const NS = "http://www.w3.org/2000/svg";
+  const HIST = 90;
   const root = document.getElementById("root");
 
   // ------------------------------------------------------------ helpers
@@ -14,20 +14,28 @@
     if (text != null) e.textContent = text;
     return e;
   };
+  /** Builds an element from a trusted static template (never put data into these). */
+  const tpl = (html) => { const d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstElementChild; };
+  const refs = (node) => { const r = {}; $$("[data-r]", node).forEach((n) => (r[n.dataset.r] = n)); return r; };
   const call = async (cmd, args) => {
     try { return await window.__TAURI__.core.invoke("rpc", { cmd, args: args || null }); } catch (e) { return { __error: String(e) }; }
   };
+  /** Commands of the window process itself (not the tray process). */
+  const native = (name) => { try { return window.__TAURI__.core.invoke(name).catch(() => {}); } catch (_) { return null; } };
+  const closeWindow = () => native("close_window");
   const ok = (v) => v != null && !v.__error;
   const errText = (v) => (v && v.__error) || "Failed";
   const rate = (b) => { let v = Math.max(0, b || 0), i = 0; while (v >= 1024 && i < 3) { v /= 1024; i++; } return (i === 0 || v >= 10 ? v.toFixed(0) : v.toFixed(1)) + ["B", "K", "M", "G"][i]; };
   const size = (b) => { let v = Math.max(0, b || 0), i = 0; while (v >= 1024 && i < 4) { v /= 1024; i++; } return v.toFixed(i > 2 ? 1 : v >= 100 || i === 0 ? 0 : 1) + " " + ["B", "KB", "MB", "GB", "TB"][i]; };
   const gb = (b) => (b / 1073741824).toFixed(1) + " GB";
+  const gbn = (b) => (b / 1073741824).toFixed(b >= 1.07e11 ? 0 : 1);
   const ms = (v) => (v == null || !isFinite(v) ? "—" : (v < 10 ? v.toFixed(1) : v.toFixed(0)) + " ms");
   const pct = (v) => Math.round(v || 0) + "%";
   const uptime = (s) => { const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; };
   const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   const dur = (s) => (s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`);
   const clean = (n) => String(n).replace(/\.app$/i, "");
+  const set = (node, t) => { if (node && node.textContent !== t) node.textContent = t; };
 
   async function copyText(t) {
     try { await navigator.clipboard.writeText(t); return true; } catch (_) { /* fall through */ }
@@ -36,93 +44,125 @@
     ta.remove(); return done;
   }
 
-  function svgNode(cls) {
-    const s = document.createElementNS(NS, "svg");
-    s.setAttribute("class", cls || "spark"); s.setAttribute("viewBox", "0 0 180 36"); s.setAttribute("preserveAspectRatio", "none");
-    s.innerHTML = '<path class="area"/><path class="line"/><g class="marks"></g>';
-    return s;
-  }
-  function spark(vals, max, cls) {
-    const svg = svgNode(cls);
-    const W = 180, H = 36, step = W / (HIST - 1), n = vals.length;
-    const top = max || Math.max(1, ...vals.filter((v) => v != null));
-    const x = (i) => W - (n - 1 - i) * step;
-    const y = (v) => H - 2 - (Math.min(v, top) / top) * (H - 4);
-    let line = "", area = "", marks = "", seg = [];
-    const pt = (p) => p[0].toFixed(1) + " " + p[1].toFixed(1);
-    const flush = () => {
-      if (seg.length) {
-        line += "M" + seg.map(pt).join("L");
-        area += `M${seg[0][0].toFixed(1)} ${H}L` + seg.map(pt).join("L") + `L${seg[seg.length - 1][0].toFixed(1)} ${H}Z`;
-      }
-      seg = [];
+  // ------------------------------------------------------------ icons (24px, stroked)
+  const ICON = {
+    gauge: '<path d="M4.6 17a8.5 8.5 0 1 1 14.8 0"/><path d="M12 13.5l3.6-4.2"/><circle cx="12" cy="14.6" r="1.2"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.9 3 2.9 15 0 18M12 3c-2.9 3-2.9 15 0 18"/>',
+    list: '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.6" cy="6" r=".9"/><circle cx="4.6" cy="12" r=".9"/><circle cx="4.6" cy="18" r=".9"/>',
+    sliders: '<path d="M4 6h7M17 6h3M4 12h3M13 12h7M4 18h9M19 18h1"/><circle cx="14" cy="6" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="16" cy="18" r="2.2"/>',
+    cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2.5"/><path d="M9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/>',
+    mem: '<rect x="2.5" y="7" width="19" height="9" rx="2"/><path d="M6.5 16v2.5M10.5 16v2.5M14.5 16v2.5M18.5 16v2.5M6.5 10.5v2M10.5 10.5v2M14.5 10.5v2M18.5 10.5v2"/>',
+    gpu: '<rect x="2.5" y="6.5" width="19" height="11" rx="2.5"/><circle cx="9" cy="12" r="2.8"/><path d="M15 10.2h3M15 13.8h3"/>',
+    disk: '<rect x="3" y="4.5" width="18" height="15" rx="3.2"/><path d="M3 14h18"/><circle cx="17.2" cy="16.9" r=".8"/>',
+    net: '<path d="M8 20V5M8 5L4.8 8.2M8 5l3.2 3.2M16 4v15M16 19l-3.2-3.2M16 19l3.2-3.2"/>',
+    wifi: '<path d="M2.6 9.2a14 14 0 0 1 18.8 0M5.7 12.6a9.4 9.4 0 0 1 12.6 0M8.9 16a4.8 4.8 0 0 1 6.2 0"/><circle cx="12" cy="19.2" r="1.1"/>',
+    batt: '<rect x="2.5" y="7" width="17" height="10" rx="2.6"/><path d="M22 10.4v3.2M6 10.5v3"/>',
+    temp: '<path d="M10 14.4V5.2a2 2 0 0 1 4 0v9.2a4 4 0 1 1-4 0z"/>',
+    bt: '<path d="M7 7.5l10 9-5 4.2V3.3L17 7.5l-10 9"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5.2l3.2 1.9"/>',
+    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.5M12 18.7v2.5M2.8 12h2.5M18.7 12h2.5M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
+    pause: '<path d="M9 6v12M15 6v12"/>',
+    play: '<path d="M8 5.5v13l10.5-6.5z"/>',
+    power: '<path d="M12 3v8.5"/><path d="M6.6 6.9a8 8 0 1 0 10.8 0"/>',
+    bell: '<path d="M6 16.5V11a6 6 0 1 1 12 0v5.5l1.6 2H4.4z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/>',
+    eyeoff: '<path d="M3.5 3.5l17 17"/><path d="M10.7 5.1c.4-.1.8-.1 1.3-.1 5 0 8.4 3.9 9.5 7a14.5 14.5 0 0 1-2.6 3.8M6.2 6.9C4.4 8.3 3.2 10.2 2.5 12c1.1 3.1 4.5 7 9.5 7 1.4 0 2.7-.3 3.8-.8"/>',
+    archive: '<rect x="3" y="4" width="18" height="5" rx="1.6"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',
+    info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.1"/>',
+    menubar: '<rect x="2.5" y="4" width="19" height="16" rx="2.6"/><path d="M2.5 8.6h19M6.5 6.3h.1M9.3 6.3h.1"/>',
+    activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  };
+  const icon = (name) => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICON[name] || ""}</svg>`;
+  const badge = (name, a, b) => `<div class="ib" style="--a:var(${a});--b:var(${b})">${icon(name)}</div>`;
+
+  // ------------------------------------------------------------ small components
+  let gid = 0;
+  function ringEl(a, b) {
+    const id = "rg" + ++gid, C = 2 * Math.PI * 38;
+    const e = tpl(`<div class="ring"><svg viewBox="0 0 92 92"><defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(${a})"/><stop offset="1" stop-color="var(${b})"/></linearGradient></defs><circle class="trk" cx="46" cy="46" r="38"/><circle class="prg" cx="46" cy="46" r="38" stroke="url(#${id})" stroke-dasharray="${C}" stroke-dashoffset="${C}" transform="rotate(-90 46 46)"/></svg><div class="mid"><b data-r="v"></b><small data-r="s"></small></div></div>`);
+    const r = refs(e), prg = $(".prg", e);
+    e.set = (frac, big, unit, small) => {
+      prg.style.strokeDashoffset = C * (1 - Math.min(1, Math.max(0, frac || 0)));
+      r.v.innerHTML = ""; r.v.append(document.createTextNode(big)); if (unit) r.v.append(el("i", "", unit));
+      set(r.s, small || "");
     };
-    vals.forEach((v, i) => {
-      if (v == null) { flush(); marks += `<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${H - 9}" y2="${H}"/>`; }
-      else seg.push([x(i), y(v)]);
-    });
-    flush();
-    $(".line", svg).setAttribute("d", line); $(".area", svg).setAttribute("d", area); $(".marks", svg).innerHTML = marks;
-    return svg;
+    return e;
   }
-  const kv = (pairs) => { const d = el("div", "kv"); pairs.filter(Boolean).forEach(([k, v]) => d.append(el("span", "", k), el("span", "", v))); return d; };
-  const list = (rows) => { const d = el("div", "list"); rows.forEach(([a, b]) => { const r = el("div", "li"); r.append(el("span", "", a), el("span", "", b)); d.append(r); }); return d; };
-  function card(title, color, right) {
-    const c = el("section", "card");
-    if (color) c.style.setProperty("--c", color);
-    const r = el("div", "row"); r.append(el("h3", "", title));
-    if (right != null) r.append(el("b", "val", right));
-    c.append(r); return c;
+  function sparkEl(color) {
+    const id = "sg" + ++gid;
+    const w = el("div", "sparkwrap"); w.style.setProperty("--c", color);
+    const svg = document.createElementNS(NS, "svg");
+    svg.setAttribute("class", "spark"); svg.setAttribute("viewBox", "0 0 180 40"); svg.setAttribute("preserveAspectRatio", "none");
+    svg.innerHTML = `<defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity=".34"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><path class="area" fill="url(#${id})"/><path class="line"/><g class="marks"></g>`;
+    const dot = el("i", "dot"); w.append(svg, dot);
+    const area = $(".area", svg), line = $(".line", svg), marks = $(".marks", svg);
+    w.set = (vals, max, small) => {
+      svg.setAttribute("class", "spark" + (small ? " sm" : ""));
+      const W = 180, H = 40, step = W / (HIST - 1), n = vals.length;
+      const top = max || Math.max(1, ...vals.filter((v) => v != null));
+      const x = (i) => W - (n - 1 - i) * step, y = (v) => H - 3 - (Math.min(v, top) / top) * (H - 8);
+      let l = "", a = "", m = "", seg = [], last = null;
+      const pt = (p) => p[0].toFixed(1) + " " + p[1].toFixed(1);
+      const flush = () => { if (seg.length) { l += "M" + seg.map(pt).join("L"); a += `M${seg[0][0].toFixed(1)} ${H}L` + seg.map(pt).join("L") + `L${seg[seg.length - 1][0].toFixed(1)} ${H}Z`; } seg = []; };
+      vals.forEach((v, i) => { if (v == null) { flush(); m += `<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${H - 11}" y2="${H}"/>`; } else { seg.push([x(i), y(v)]); last = [x(i), y(v)]; } });
+      flush();
+      line.setAttribute("d", l); area.setAttribute("d", a); marks.innerHTML = m;
+      if (last) { dot.style.left = (100 * last[0]) / W + "%"; dot.style.top = (100 * last[1]) / H + "%"; dot.hidden = false; } else dot.hidden = true;
+    };
+    return w;
   }
-  const bar = (frac, color) => { const b = el("div", "bar"); const i = el("i"); i.style.width = Math.min(100, Math.max(0, frac * 100)) + "%"; if (color) i.style.background = color; b.append(i); return b; };
-  function stack(parts, total) {
-    const b = el("div", "stack");
-    parts.forEach((p) => { const i = el("i"); i.style.width = Math.max(0, (100 * p.v) / Math.max(1, total)) + "%"; i.style.background = p.color; b.append(i); });
-    return b;
-  }
-  function legend(parts) {
-    const d = el("div", "legend");
-    parts.forEach((p) => { const s = el("span"); const dot = el("i"); dot.style.background = p.color; s.append(dot, document.createTextNode(`${p.label} ${p.text}`)); d.append(s); });
-    return d;
-  }
+  const kvEl = (pairs) => { const d = el("div", "kv"); pairs.filter(Boolean).forEach(([k, v]) => d.append(el("span", "", k), el("span", "", v))); return d; };
+  const listEl = (rows) => { const d = el("div", "list"); rows.forEach(([a, b]) => { const r = el("div", "li"); r.append(el("span", "", a), el("span", "", b)); d.append(r); }); return d; };
   const chip = (text, kind) => el("span", "chip" + (kind ? " " + kind : ""), text);
-  const btn = (text, fn, cls) => { const b = el("button", "btn" + (cls ? " " + cls : ""), text); b.addEventListener("click", () => fn(b)); return b; };
+  const btn = (text, fn, cls, ico) => { const b = tpl(`<button class="btn${cls ? " " + cls : ""}">${ico ? icon(ico) : ""}<span></span></button>`); $("span", b).textContent = text; b.addEventListener("click", () => fn(b)); return b; };
   const liRow = (a, b) => { const r = el("div", "li"); r.append(el("span", "", a), el("span", "", b)); return r; };
-  const setText = (id, t) => { const e = document.getElementById(id); if (e && e.textContent !== t) e.textContent = t; };
+  const card = (title, ico, a, b, right) => {
+    const c = tpl(`<section class="card" style="--a:var(${a});--b:var(${b});--c:var(${a})"><div class="ch">${badge(ico, a, b)}<div class="ct"></div><div class="grow"></div><div class="cv" data-r="cv"></div></div></section>`);
+    $(".ct", c).textContent = title; const r = refs(c); if (right != null) r.cv.textContent = right; c.cv = r.cv; return c;
+  };
+  const bar = (frac, a, b) => { const x = el("div", "bar"), i = el("i"); i.style.width = Math.min(100, Math.max(0, frac * 100)) + "%"; if (a) i.style.setProperty("--a", `var(${a})`); if (b) i.style.setProperty("--b", `var(${b})`); x.append(i); return x; };
+  const stackEl = () => el("div", "stack");
+  const legendEl = () => el("div", "legend");
 
   // ------------------------------------------------------------ popover
-  let tab = "ov", procTimer = null, netInit = false, lastDash = null, smart = null, sensorsOpen = false;
-  const tools = {};
+  let tab = "ov", procTimer = null, netInit = false, lastDash = null, smart = null, sensorsOpen = false, procsMoreBuilt = false;
+  const tools = {}, ov = {};
+  const TABS = ["ov", "net", "proc", "tools"];
+  const volEls = new Map();
 
   function buildPopover() {
-    root.innerHTML = `
-    <div class="top"><span class="dot" id="dot"></span><h1>Barwatch</h1><span class="sub" id="sub"></span></div>
-    <div class="tabs" id="tabs"><button data-t="ov" class="on">Overview</button><button data-t="net">Network</button><button data-t="proc">Processes</button><button data-t="tools">Tools</button></div>
-    <div class="pane on" id="p-ov"></div>
-    <div class="pane" id="p-net"><div id="net-live" style="display:contents"></div>
-      <section class="card" id="dns-card"><div class="row"><h3>DNS</h3><span class="small mut" id="dns-svc"></span></div>
-        <div class="small mut" id="dns-cur" style="margin-top:4px"></div>
-        <div class="pill"><select id="dns-sel"></select><button class="btn primary" id="dns-go">Apply</button></div>
-        <div class="pill"><input type="text" id="dns-custom" placeholder="Custom: 1.1.1.1, 9.9.9.9"><button class="btn" id="dns-go2">Use</button></div>
-        <div class="msg" id="dns-msg">Changing DNS asks for your administrator password.</div></section></div>
-    <div class="pane" id="p-proc"><div id="proc-live" style="display:contents"></div><div id="proc-more" style="display:contents"></div></div>
-    <div class="pane" id="p-tools"></div>
-    <div class="foot"><button id="b-set">Settings…</button><button id="b-pause">Pause</button><span class="sp"></span><button id="b-quit">Quit</button></div>`;
+    document.body.classList.remove("solid");
+    root.innerHTML = `<div class="app">
+      <header class="hd"><img class="logo" src="logo.png" alt=""><div class="ttl"><b>Barwatch</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
+      <nav class="seg" id="tabs" role="tablist"><i class="thumb"></i>
+        <button role="tab" data-t="ov" class="on">${icon("gauge")}Overview</button>
+        <button role="tab" data-t="net">${icon("globe")}Network</button>
+        <button role="tab" data-t="proc">${icon("list")}Processes</button>
+        <button role="tab" data-t="tools">${icon("sliders")}Tools</button></nav>
+      <main><section class="pane on" id="p-ov"></section><section class="pane" id="p-net"></section><section class="pane" id="p-proc"></section><section class="pane" id="p-tools"></section></main>
+      <footer class="ft"><button class="btn" id="b-set">${icon("gear")}Settings</button><button class="btn" id="b-pause"></button><span class="sp"></span><button class="btn" id="b-quit">${icon("power")}Quit</button></footer></div>`;
     $$("#tabs button").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.t)));
     $("#b-set").addEventListener("click", () => call("open_settings"));
     $("#b-quit").addEventListener("click", () => call("quit"));
-    $("#b-pause").addEventListener("click", async () => {
-      const s = await call("settings_get");
-      if (ok(s)) await call("settings_set", { settings: { ...s, paused: !s.paused } });
+    $("#b-pause").addEventListener("click", async () => { const s = await call("settings_get"); if (ok(s)) await call("settings_set", { settings: { ...s, paused: !s.paused } }); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeWindow();
+      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && document.activeElement && document.activeElement.closest("#tabs")) {
+        const i = (TABS.indexOf(tab) + (e.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length;
+        selectTab(TABS[i]); $(`#tabs button[data-t=${TABS[i]}]`).focus();
+      }
     });
-    $("#dns-go").addEventListener("click", () => applyDns("dns_set", { preset: $("#dns-sel").value }));
-    $("#dns-go2").addEventListener("click", () => applyDns("dns_set_custom", { servers: $("#dns-custom").value }));
-    buildTools();
+    buildOverview(); buildNetwork(); buildTools();
+    selectTab(window.__TAB && TABS.includes(window.__TAB) ? window.__TAB : "ov", true);
   }
 
-  function selectTab(t) {
+  function selectTab(t, instant) {
     tab = t;
-    $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.t === t));
+    const i = TABS.indexOf(t);
+    $$("#tabs button").forEach((b) => { const on = b.dataset.t === t; b.classList.toggle("on", on); b.setAttribute("aria-selected", on); });
+    const thumb = $("#tabs .thumb");
+    if (instant) thumb.style.transition = "none";
+    thumb.style.transform = `translateX(${i * 100}%)`;
+    if (instant) requestAnimationFrame(() => (thumb.style.transition = ""));
     $$(".pane").forEach((p) => p.classList.toggle("on", p.id === "p-" + t));
     clearInterval(procTimer);
     if (t === "proc") { pollProcs(); procTimer = setInterval(pollProcs, 2000); } else call("procs_stop");
@@ -130,100 +170,39 @@
     if (lastDash) render(lastDash);
   }
 
-  async function pollProcs() {
-    const p = await call("procs");
-    if (!ok(p)) return;
-    const mk = (title, rows, f) => { const c = card(title); c.append(list(rows.map((r) => [clean(r.name), f(r)]))); return c; };
-    $("#proc-live").replaceChildren(
-      mk("Top CPU", p.cpu, (r) => r.cpu.toFixed(1) + "%"),
-      mk("Top memory", p.mem, (r) => size(r.mem)),
-      mk("Top disk activity", p.disk.filter((r) => r.io > 0), (r) => rate(r.io) + "/s"),
-    );
-    if (!$("#proc-more").children.length) {
-      const c = card("More"); c.append(el("div", "small mut", "Network and energy need a short measurement (about 2 s)."));
-      const out = el("div", "list"), row = el("div", "pill");
-      row.append(
-        btn("Top network", async (b) => { b.disabled = true; const r = await call("top_net"); b.disabled = false; out.replaceChildren(...(ok(r) && r.length ? r.map((x) => liRow(clean(x.name), rate(x.bps) + "/s")) : [liRow("Nothing is using the network", "")])); }),
-        btn("Top energy", async (b) => { b.disabled = true; const r = await call("top_energy"); b.disabled = false; out.replaceChildren(...(ok(r) && r.length ? r.map((x) => liRow(clean(x.name), x.power.toFixed(1))) : [liRow("No data", "")])); }),
-      );
-      c.append(row, out); $("#proc-more").append(c);
-    }
+  // ---- Overview (built once, updated in place so rings and bars animate)
+  function buildOverview() {
+    const p = $("#p-ov");
+
+    ov.cpu = tpl(`<section class="card" style="--a:var(--cpu-a);--b:var(--cpu-b);--c:var(--cpu-a)"><div class="ch">${badge("cpu", "--cpu-a", "--cpu-b")}<div class="ct">CPU</div><div class="grow"></div><div class="cv mut" data-r="cores">—</div></div>
+      <div class="hero"><div data-r="ring"></div><div><div class="sub" data-r="split">—</div><div data-r="sw"></div>
+        <div class="stats3"><div><small>Load</small><b data-r="load">—</b></div><div><small>Temp</small><b data-r="temp">—</b></div><div><small>Uptime</small><b data-r="up">—</b></div></div></div></div>
+      <div class="coreswrap" data-r="coreswrap"></div></section>`);
+    ov.cpu.r = refs(ov.cpu); ov.cpu.ring = ringEl("--cpu-a", "--cpu-b"); ov.cpu.r.ring.replaceWith(ov.cpu.ring);
+    ov.cpu.spark = sparkEl("var(--cpu-a)"); ov.cpu.r.sw.replaceWith(ov.cpu.spark);
+
+    ov.mem = tpl(`<section class="card" style="--a:var(--mem-a);--b:var(--mem-b);--c:var(--mem-a)"><div class="ch">${badge("mem", "--mem-a", "--mem-b")}<div class="ct">Memory</div><div class="grow"></div><div class="cv mut" data-r="tot">—</div></div>
+      <div class="hero"><div data-r="ring"></div><div><div class="sub" data-r="line">—</div><div class="stack" data-r="stack"></div><div class="legend" data-r="legend"></div></div></div>
+      <div class="row small" style="margin-top:9px"><span class="mut" data-r="swap">—</span><span data-r="chip"></span></div><div data-r="sw" style="margin-top:6px"></div></section>`);
+    ov.mem.r = refs(ov.mem); ov.mem.ring = ringEl("--mem-a", "--mem-b"); ov.mem.r.ring.replaceWith(ov.mem.ring);
+    ov.mem.spark = sparkEl("var(--mem-a)"); ov.mem.r.sw.replaceWith(ov.mem.spark);
+
+    ov.net = tpl(`<section class="card" style="--a:var(--net-a);--b:var(--net-b);--c:var(--net-a)"><div class="ch">${badge("net", "--net-a", "--net-b")}<div class="ct">Network</div><div class="grow"></div><div class="cv mut small" data-r="if">—</div></div>
+      <div class="pair"><div><div class="lbl">↓ Download</div><div class="big" data-r="down">—</div><div data-r="sd"></div></div><div style="--c:var(--up-a)"><div class="lbl">↑ Upload</div><div class="big" data-r="up">—</div><div data-r="su"></div></div></div>
+      <div data-r="kv"></div></section>`);
+    ov.net.r = refs(ov.net); ov.net.sd = sparkEl("var(--net-a)"); ov.net.su = sparkEl("var(--up-a)");
+    ov.net.r.sd.replaceWith(ov.net.sd); ov.net.r.su.replaceWith(ov.net.su);
+
+    ov.wifi = card("Wi-Fi", "wifi", "--wifi-a", "--wifi-b", ""); ov.wifi.hidden = true; ov.wifi.body = el("div"); ov.wifi.append(ov.wifi.body);
+    ov.disk = card("Disk", "disk", "--disk-a", "--disk-b", ""); ov.disk.vols = el("div"); ov.disk.extra = el("div"); ov.disk.append(ov.disk.vols, ov.disk.extra);
+    ov.batt = card("Battery", "batt", "--batt-a", "--batt-b", ""); ov.batt.hidden = true; ov.batt.body = el("div"); ov.batt.append(ov.batt.body);
+    ov.gpu = card("GPU", "gpu", "--gpu-a", "--gpu-b", ""); ov.gpu.hidden = true; ov.gpu.spark = sparkEl("var(--gpu-a)"); ov.gpu.extra = el("div"); ov.gpu.append(ov.gpu.spark, ov.gpu.extra);
+    ov.sens = card("Sensors", "temp", "--temp-a", "--temp-b", ""); ov.sens.hidden = true; ov.sens.body = el("div"); ov.sens.append(ov.sens.body);
+    ov.bt = card("Bluetooth", "bt", "--net-b", "--cpu-b", ""); ov.bt.hidden = true; ov.bt.body = el("div"); ov.bt.append(ov.bt.body);
+    ov.clk = card("Clocks", "clock", "--misc-a", "--misc-b", ""); ov.clk.hidden = true; ov.clk.body = el("div"); ov.clk.append(ov.clk.body);
+    p.append(ov.cpu, ov.mem, ov.net, ov.wifi, ov.disk, ov.batt, ov.gpu, ov.sens, ov.bt, ov.clk);
   }
 
-  async function loadDns() {
-    const info = await call("dns_info");
-    if (!ok(info)) return;
-    setText("dns-svc", info.service ? `${info.service} · ${info.interface}` : "no active service");
-    setText("dns-cur", info.servers.length ? "Using " + info.servers.join(", ") : "Using system default");
-    $("#dns-sel").replaceChildren(...info.presets.map((p) => { const o = el("option", "", p === "default" ? "System default" : p); o.value = p; return o; }));
-  }
-
-  async function applyDns(cmd, args) {
-    const msg = $("#dns-msg"), btns = $$("#dns-card .btn");
-    btns.forEach((b) => (b.disabled = true)); msg.className = "msg"; msg.textContent = "Waiting for authorization…";
-    const r = await call(cmd, args);
-    btns.forEach((b) => (b.disabled = false));
-    if (ok(r) && typeof r === "string") { msg.textContent = r; loadDns(); } else { msg.className = "msg err"; msg.textContent = errText(r); }
-  }
-
-  // ---- Tools tab (built once, state refreshed from each dash)
-  function buildTools() {
-    const p = $("#p-tools");
-    const speed = card("Speed test"), sOut = el("div", "msg", "Uses Apple's networkQuality. Takes about 20 seconds and some data."), sRow = el("div", "pill");
-    sRow.append(btn("Run speed test", async (b) => {
-      b.disabled = true; sOut.className = "msg"; sOut.textContent = "Measuring…";
-      const r = await call("speed_test"); b.disabled = false;
-      if (ok(r)) sOut.textContent = `↓ ${r.down_mbps.toFixed(0)} Mbit/s · ↑ ${r.up_mbps.toFixed(0)} Mbit/s${r.rpm ? " · " + r.rpm + " RPM" : ""}${r.rtt_ms ? " · " + r.rtt_ms.toFixed(0) + " ms idle latency" : ""}`;
-      else { sOut.className = "msg err"; sOut.textContent = errText(r); }
-    }, "primary"));
-    speed.append(sRow, sOut);
-
-    const tr = card("Traceroute"), trIn = el("input"), trOut = el("div", "list"), trMsg = el("div", "msg"), trRow = el("div", "pill");
-    trIn.type = "text"; trIn.placeholder = "example.com"; trIn.value = "1.1.1.1";
-    trRow.append(trIn, btn("Trace", async (b) => {
-      b.disabled = true; trMsg.className = "msg"; trMsg.textContent = "Tracing (up to 45 s)…"; trOut.replaceChildren();
-      const r = await call("traceroute", { host: trIn.value }); b.disabled = false;
-      if (ok(r)) { trMsg.textContent = ""; trOut.replaceChildren(...r.map((h) => liRow(`${h.n}  ${h.ip || "*"}`, h.ms == null ? "" : ms(h.ms)))); } else { trMsg.className = "msg err"; trMsg.textContent = errText(r); }
-    }));
-    tr.append(trRow, trMsg, trOut);
-
-    const net = card("Network"), nRow = el("div", "pill"), nMsg = el("div", "msg");
-    nRow.append(
-      btn("Wi-Fi off", async () => { const r = await call("wifi_power", { on: false }); nMsg.textContent = ok(r) || r == null ? "Wi-Fi switched off" : errText(r); }),
-      btn("Wi-Fi on", async () => { const r = await call("wifi_power", { on: true }); nMsg.textContent = ok(r) || r == null ? "Wi-Fi switched on" : errText(r); }),
-      btn("Flush DNS", async (b) => { b.disabled = true; nMsg.textContent = "Waiting for authorization…"; const r = await call("dns_flush"); b.disabled = false; nMsg.textContent = ok(r) ? r : errText(r); }),
-    );
-    net.append(nRow, nMsg);
-
-    const awake = card("Keep awake"), aRow = el("div", "pill");
-    tools.awakeBtn = btn("Keep Mac awake", () => call("awake_set", { on: !tools.awake }));
-    aRow.append(tools.awakeBtn);
-    awake.append(el("div", "small mut", "Stops the Mac and display from sleeping until you turn it off or quit."), aRow);
-
-    const timer = card("Timer"), tRow = el("div", "pill");
-    tools.timerVal = el("b", "val", ""); $(".row", timer).append(tools.timerVal);
-    [5, 10, 25, 45].forEach((m) => tRow.append(btn(m + " min", () => call("timer_start", { secs: m * 60 }))));
-    tRow.append(btn("Stop", () => call("timer_stop")));
-    timer.append(tRow, el("div", "small mut", "Notifies you when it ends. Add the Timer module to the menu bar to watch it count down."));
-
-    tools.hide = card("Menu bar icons"); tools.hideInfo = el("div", "small mut");
-    const hRow = el("div", "pill");
-    hRow.append(btn("Hide", () => call("hide_mode", { mode: "hidden" })), btn("Reveal", () => call("hide_mode", { mode: "revealed" })), btn("Reveal all", () => call("hide_mode", { mode: "all" })));
-    tools.hide.append(tools.hideInfo, hRow);
-
-    const more = card("Barwatch"), mMsg = el("div", "msg"), mRow = el("div", "pill");
-    mRow.append(
-      btn("Copy diagnostics", async () => { const r = await call("diagnostics"); mMsg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
-      btn("Check for updates", async (b) => {
-        b.disabled = true; mMsg.className = "msg"; mMsg.textContent = "Checking…"; const r = await call("update_check"); b.disabled = false;
-        if (ok(r)) { mMsg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer && r.url) mMsg.append(" ", btn("Open", () => call("open_url", { url: r.url }))); } else { mMsg.className = "msg err"; mMsg.textContent = errText(r); }
-      }),
-    );
-    more.append(mRow, mMsg);
-    p.append(speed, tr, net, awake, timer, tools.hide, more);
-  }
-
-  // ---- Overview
   const SENSOR_GROUPS = [
     ["CPU cores", (l) => l.includes("tdie") || l.includes("cpu"), "avg"],
     ["Power management", (l) => l.includes("tdev") || l.includes("tcal"), "max"],
@@ -242,55 +221,70 @@
     return rows;
   }
 
-  function overview(d) {
-    const s = d.snap, out = [];
-
-    const cpu = card("CPU", "var(--cpu)", pct(s.cpu)); cpu.append(spark(s.cpu_hist, 100));
-    if (s.cpu_idle || s.cpu_user) {
-      cpu.append(stack([{ v: s.cpu_user, color: "var(--cpu)" }, { v: s.cpu_system, color: "var(--up)" }, { v: s.cpu_idle, color: "var(--track)" }], 100),
-        legend([{ label: "User", text: pct(s.cpu_user), color: "var(--cpu)" }, { label: "System", text: pct(s.cpu_system), color: "var(--up)" }, { label: "Idle", text: pct(s.cpu_idle), color: "var(--track)" }]));
-    }
+  function updateOverview(d) {
+    const s = d.snap;
+    // CPU
+    const c = ov.cpu, cr = c.r;
+    c.ring.set(s.cpu / 100, String(Math.round(s.cpu)), "%", "CPU");
+    set(cr.split, `User ${pct(s.cpu_user)} · System ${pct(s.cpu_system)} · Idle ${pct(s.cpu_idle)}`);
+    c.spark.set(s.cpu_hist, 100);
+    set(cr.load, s.load[0].toFixed(2)); cr.load.parentElement.title = "Load average 1 / 5 / 15 min: " + s.load.map((v) => v.toFixed(2)).join(" / "); set(cr.temp, s.cpu_temp != null ? s.cpu_temp.toFixed(0) + "°" : "—"); set(cr.up, s.uptime ? uptime(s.uptime) : "—");
+    set(cr.cores, s.cores.length ? `${s.cores.length} cores` : "");
     if (s.cores.length) {
-      const groups = s.ecores && s.pcores && s.ecores + s.pcores === s.cores.length ? [["Efficiency", s.cores.slice(0, s.ecores)], ["Performance", s.cores.slice(s.ecores)]] : [["Cores", s.cores]];
-      groups.forEach(([name, cs]) => {
-        const g = el("div", "coregroup"); g.append(el("span", "small mut", `${name} · ${cs.length}`));
-        const cores = el("div", "cores"); cs.forEach((v) => { const i = el("i"); i.style.height = Math.max(2, (v / 100) * 22) + "px"; cores.append(i); });
-        g.append(cores); cpu.append(g);
-      });
+      const groups = s.ecores && s.pcores && s.ecores + s.pcores === s.cores.length ? [["Efficiency", s.cores.slice(0, s.ecores), "e"], ["Performance", s.cores.slice(s.ecores), "p"]] : [["Cores", s.cores, "e"]];
+      if (cr.coreswrap.children.length !== groups.length || +cr.coreswrap.dataset.n !== s.cores.length) {
+        cr.coreswrap.dataset.n = s.cores.length;
+        cr.coreswrap.replaceChildren(...groups.map(([name, cs, k]) => { const g = el("div", "coregroup"); g.style.flex = cs.length + " 1 0"; g.append(el("small", "", `${name} · ${cs.length}`)); const cores = el("div", "cores " + k); cs.forEach(() => cores.append(el("i"))); g.append(cores); return g; }));
+      }
+      let idx = 0;
+      $$(".cores i", cr.coreswrap).forEach((i) => { i.style.height = Math.max(3, (s.cores[idx++] / 100) * 26) + "px"; });
     }
-    cpu.append(kv([["Load", s.load.map((v) => v.toFixed(2)).join("  ")], s.uptime ? ["Uptime", uptime(s.uptime)] : null, s.cpu_temp != null ? ["Temperature", s.cpu_temp.toFixed(0) + " °C"] : null]));
-    out.push(cpu);
 
-    const mem = card("Memory", "var(--mem)", `${gb(s.mem_used)} of ${gb(s.mem_total)}`);
-    mem.append(stack([{ v: s.mem_app, color: "var(--mem)" }, { v: s.mem_wired, color: "var(--disk)" }, { v: s.mem_compressed, color: "var(--gpu)" }, { v: s.mem_cached, color: "var(--down)" }, { v: s.mem_free, color: "var(--track)" }], s.mem_total));
-    mem.append(legend([{ label: "App", text: gb(s.mem_app), color: "var(--mem)" }, { label: "Wired", text: gb(s.mem_wired), color: "var(--disk)" }, { label: "Compressed", text: gb(s.mem_compressed), color: "var(--gpu)" }, { label: "Cached", text: gb(s.mem_cached), color: "var(--down)" }]));
-    const pr = ["", "Normal", "Warning", "Critical"][s.mem_pressure], mrow = el("div", "row small");
-    mrow.style.marginTop = "6px"; mrow.append(el("span", "mut", s.swap_total ? `Swap ${gb(s.swap_used)} of ${gb(s.swap_total)}` : "No swap in use"));
-    if (pr) mrow.append(chip(pr, s.mem_pressure === 2 ? "warn" : s.mem_pressure === 3 ? "bad" : ""));
-    mem.append(mrow, spark(s.mem_hist, 100)); out.push(mem);
+    // Memory
+    const m = ov.mem, mr = m.r, mp = (100 * s.mem_used) / Math.max(1, s.mem_total);
+    m.ring.set(mp / 100, String(Math.round(mp)), "%", "Used");
+    set(mr.tot, `${gbn(s.mem_used)} of ${gbn(s.mem_total)} GB`);
+    set(mr.line, ["", "Pressure normal", "Pressure rising", "Pressure critical"][s.mem_pressure] || "");
+    const parts = [["App", s.mem_app, "--mem-a"], ["Wired", s.mem_wired, "--disk-a"], ["Compressed", s.mem_compressed, "--gpu-a"], ["Cached", s.mem_cached, "--net-a"], ["Free", s.mem_free, "--track"]];
+    if (!mr.stack.children.length) { parts.forEach(([, , col]) => { const i = el("i"); i.style.background = `var(${col})`; mr.stack.append(i); }); parts.slice(0, 4).forEach(([n, , col]) => { const sp = el("span"); const dot = el("i"); dot.style.background = `var(${col})`; sp.append(dot, el("b", "", ""), document.createTextNode("")); sp.lastChild.textContent = n; mr.legend.append(sp); }); }
+    [...mr.stack.children].forEach((i, k) => (i.style.width = (100 * parts[k][1]) / Math.max(1, s.mem_total) + "%"));
+    [...mr.legend.children].forEach((sp, k) => { sp.children[1].textContent = gb(parts[k][1]) + " "; sp.children[1].style.fontWeight = 600; sp.children[1].style.color = "var(--fg)"; });
+    set(mr.swap, s.swap_total ? `Swap ${gb(s.swap_used)} of ${gb(s.swap_total)}` : "No swap in use");
+    const pr = ["", "Normal", "Warning", "Critical"][s.mem_pressure];
+    mr.chip.replaceChildren(...(pr ? [chip(pr, s.mem_pressure === 2 ? "warn" : s.mem_pressure === 3 ? "bad" : "")] : []));
+    m.spark.set(s.mem_hist, 100, true);
 
-    const net = card("Network", null, s.ifaces.length ? s.ifaces[0].name + " · " + s.ifaces[0].ips[0] : ""); $(".val", net).className = "small mut";
-    const pair = el("div", "pair"), dn = el("div"), upc = el("div");
-    dn.style.setProperty("--c", "var(--down)"); dn.append(el("div", "small mut", "↓ Download"), el("b", "val", rate(s.net_down) + "/s"), spark(s.down_hist, 0, "spark sm"));
-    upc.style.setProperty("--c", "var(--up)"); upc.append(el("div", "small mut", "↑ Upload"), el("b", "val", rate(s.net_up) + "/s"), spark(s.up_hist, 0, "spark sm"));
-    pair.append(dn, upc); net.append(pair, kv([["Today", `↓ ${size(s.today_down)}  ↑ ${size(s.today_up)}`], ["Since launch", `↓ ${size(s.session_down)}  ↑ ${size(s.session_up)}`]])); out.push(net);
+    // Network
+    const n = ov.net, nr = n.r;
+    set(nr["if"], s.ifaces.length ? `${s.ifaces[0].name} · ${s.ifaces[0].ips[0]}` : "offline");
+    const unit = (b) => { const t = rate(b); return [t.slice(0, -1), t.slice(-1) + "/s"]; };
+    for (const [k, b] of [["down", s.net_down], ["up", s.net_up]]) { const [v, u] = unit(b); nr[k].replaceChildren(document.createTextNode(v), el("i", "", u)); }
+    n.sd.set(s.down_hist, 0, true); n.su.set(s.up_hist, 0, true);
+    nr.kv.replaceChildren(kvEl([["Today", `↓ ${size(s.today_down)}   ↑ ${size(s.today_up)}`], ["Since launch", `↓ ${size(s.session_down)}   ↑ ${size(s.session_up)}`]]));
 
+    // Wi-Fi
+    ov.wifi.hidden = !s.wifi;
     if (s.wifi) {
       const w = s.wifi, bars = w.rssi >= -55 ? 4 : w.rssi >= -65 ? 3 : w.rssi >= -75 ? 2 : w.rssi >= -85 ? 1 : 0;
-      const wf = card("Wi-Fi", "var(--down)", "▂▄▆█".slice(0, bars) + "▁▁▁▁".slice(bars) + `  ${w.rssi} dBm`);
-      wf.append(kv([["Network", w.ssid || "hidden (needs Location Services)"], ["Link speed", w.tx_rate.toFixed(0) + " Mbit/s"], ["Channel", String(w.channel)], ["Signal-to-noise", `${w.rssi - w.noise} dB`]])); out.push(wf);
+      const sig = el("span", "signal"); for (let i = 0; i < 4; i++) { const b = el("i"); b.style.height = 4 + i * 3.3 + "px"; if (i < bars) b.className = "on"; sig.append(b); }
+      ov.wifi.cv.replaceChildren(sig, document.createTextNode("  " + w.rssi + " dBm")); ov.wifi.cv.className = "cv";
+      ov.wifi.body.replaceChildren(kvEl([["Network", w.ssid || "hidden (needs Location Services)"], ["Link speed", w.tx_rate.toFixed(0) + " Mbit/s"], ["Channel", String(w.channel)], ["Signal-to-noise", `${w.rssi - w.noise} dB`]]));
     }
 
-    const disk = card("Disk", "var(--disk)", pct((100 * s.disk_used) / Math.max(1, s.disk_total)));
-    (s.disks.length ? s.disks : [{ name: "Startup disk", used: s.disk_used, total: s.disk_total }]).forEach((v) => {
-      const r = el("div", "voltop"); r.append(el("span", "", v.name), el("span", "mut small", `${gb(v.used)} of ${gb(v.total)}`)); disk.append(r, bar(v.used / Math.max(1, v.total), "var(--disk)"));
-    });
-    disk.append(kv([["Read", rate(s.disk_read) + "/s"], ["Write", rate(s.disk_write) + "/s"], smart ? ["Health (SMART)", smart] : null])); out.push(disk);
+    // Disk
+    const disk = ov.disk, vols = s.disks.length ? s.disks : [{ name: "Startup disk", used: s.disk_used, total: s.disk_total }];
+    set(disk.cv, pct((100 * s.disk_used) / Math.max(1, s.disk_total)));
+    const sig = vols.map((v) => v.name).join("|");
+    if (disk.sig !== sig) { disk.sig = sig; volEls.clear(); disk.vols.replaceChildren(...vols.map((v) => { const w = el("div", "vol"), top = el("div", "top"), b = bar(0, "--disk-a", "--disk-b"); top.append(el("span", "", v.name), el("span", "mut small", "")); w.append(top, b); volEls.set(v.name, { top: top.lastChild, fill: $("i", b) }); return w; })); }
+    vols.forEach((v) => { const r = volEls.get(v.name); if (r) { set(r.top, `${gb(v.used)} of ${gb(v.total)}`); r.fill.style.width = (100 * v.used) / Math.max(1, v.total) + "%"; } });
+    disk.extra.replaceChildren(kvEl([["Read", rate(s.disk_read) + "/s"], ["Write", rate(s.disk_write) + "/s"], smart ? ["Health (SMART)", smart] : null]));
 
+    // Battery
+    ov.batt.hidden = !s.battery;
     if (s.battery) {
-      const b = s.battery, c = card("Battery", "var(--ok)", pct(b.percent)); c.append(bar(b.percent / 100, "var(--ok)"));
-      const bt = s.temps.find((t) => t.label.toLowerCase().includes("battery"));
-      c.append(kv([
+      const b = s.battery, bt = s.temps.find((t) => t.label.toLowerCase().includes("battery"));
+      set(ov.batt.cv, pct(b.percent));
+      ov.batt.body.replaceChildren(bar(b.percent / 100, "--batt-a", "--mem-b"), kvEl([
         ["Status", b.full ? "Fully charged" : b.charging ? "Charging" : b.plugged ? "Plugged in" : "On battery"],
         b.minutes != null ? [b.charging ? "Time to full" : "Time left", `${Math.floor(b.minutes / 60)}h ${b.minutes % 60}m`] : null,
         b.watts != null ? [b.charging ? "Charging power" : "Power draw", b.watts.toFixed(1) + " W"] : null,
@@ -298,30 +292,43 @@
         b.health != null ? ["Maximum capacity", b.health.toFixed(0) + "%"] : null,
         b.cycles != null ? ["Cycles", String(b.cycles)] : null,
         bt ? ["Temperature", bt.c.toFixed(0) + " °C"] : b.temp_c != null ? ["Temperature", b.temp_c.toFixed(1) + " °C"] : null,
-      ])); out.push(c);
+      ]));
     }
-    if (s.gpu != null) { const g = card(s.gpu_name || "GPU", "var(--gpu)", pct(s.gpu)); g.append(spark(s.gpu_hist, 100)); if (s.gpu_temp != null) g.append(kv([["Temperature", s.gpu_temp.toFixed(0) + " °C"]])); out.push(g); }
+
+    // GPU
+    ov.gpu.hidden = s.gpu == null;
+    if (s.gpu != null) { ov.gpu.querySelector(".ct").textContent = s.gpu_name || "GPU"; set(ov.gpu.cv, pct(s.gpu)); ov.gpu.spark.set(s.gpu_hist, 100); ov.gpu.extra.replaceChildren(...(s.gpu_temp != null ? [kvEl([["Temperature", s.gpu_temp.toFixed(0) + " °C"]])] : [])); }
+
+    // Sensors, Bluetooth, Clocks
+    ov.sens.hidden = !s.temps.length;
     if (s.temps.length) {
-      const c = card("Sensors"), rows = sensorRows(s.temps);
-      c.append(list(sensorsOpen ? s.temps.map((t) => [t.label, t.c.toFixed(0) + " °C"]) : rows));
-      const t = el("button", "link", sensorsOpen ? "Group sensors" : `Show all ${s.temps.length}`); t.addEventListener("click", () => { sensorsOpen = !sensorsOpen; render(lastDash); }); c.append(t); out.push(c);
+      const t = el("button", "link", sensorsOpen ? "Group sensors" : `Show all ${s.temps.length}`); t.addEventListener("click", () => { sensorsOpen = !sensorsOpen; updateOverview(lastDash); });
+      ov.sens.body.replaceChildren(listEl(sensorsOpen ? s.temps.map((x) => [x.label, x.c.toFixed(0) + " °C"]) : sensorRows(s.temps)), t);
     }
-    if (s.bluetooth.length) { const c = card("Bluetooth"); c.append(list(s.bluetooth.map((t) => [t.name, t.percent + "%"]))); out.push(c); }
-    if (d.clocks && d.clocks.length) {
-      const c = card("Clocks");
-      c.append(list(d.clocks.map((z) => { try { return [z.split("/").pop().replace(/_/g, " "), new Date().toLocaleTimeString([], { timeZone: z, hour: "2-digit", minute: "2-digit" })]; } catch { return [z, "?"]; } })));
-      out.push(c);
-    }
-    return out;
+    ov.bt.hidden = !s.bluetooth.length;
+    if (s.bluetooth.length) ov.bt.body.replaceChildren(listEl(s.bluetooth.map((x) => [x.name, x.percent + "%"])));
+    ov.clk.hidden = !(d.clocks && d.clocks.length);
+    if (d.clocks && d.clocks.length) ov.clk.body.replaceChildren(listEl(d.clocks.map((z) => { try { return [z.split("/").pop().replace(/_/g, " "), new Date().toLocaleTimeString([], { timeZone: z, hour: "2-digit", minute: "2-digit" })]; } catch { return [z, "?"]; } })));
   }
 
+  // ---- Network tab
   function quality(t) {
     if (!t || !t.samples) return null;
     if (t.last == null && t.loss >= 100) return ["Offline", "bad"];
     const score = 100 - Math.min(60, t.avg / 5) - Math.min(25, t.jitter * 2) - Math.min(40, t.loss * 4);
     return score >= 85 ? ["Excellent", ""] : score >= 70 ? ["Good", ""] : score >= 50 ? ["Fair", "warn"] : ["Poor", "bad"];
   }
-
+  function buildNetwork() {
+    const p = $("#p-net");
+    p.append(el("div", "", ""), tpl(`<section class="card" id="dns-card" style="--a:var(--net-a);--b:var(--net-b)"><div class="ch">${badge("globe", "--net-a", "--net-b")}<div class="ct">DNS</div><div class="grow"></div><div class="cv mut small" id="dns-svc"></div></div>
+      <div class="sub" id="dns-cur">Using the system default</div>
+      <div class="pill"><select id="dns-sel"></select><button class="btn primary" id="dns-go">Apply</button></div>
+      <div class="pill"><input type="text" id="dns-custom" placeholder="Custom: 1.1.1.1, 9.9.9.9"><button class="btn" id="dns-go2">Use</button></div>
+      <div class="msg" id="dns-msg">Changing DNS asks for your administrator password.</div></section>`));
+    p.firstChild.style.display = "contents"; p.firstChild.id = "net-live";
+    $("#dns-go").addEventListener("click", () => applyDns("dns_set", { preset: $("#dns-sel").value }));
+    $("#dns-go2").addEventListener("click", () => applyDns("dns_set_custom", { servers: $("#dns-custom").value }));
+  }
   function renderNet(d) {
     const p = d.ping, out = [], st = p.captive.state;
     if (st === "portal") {
@@ -330,47 +337,156 @@
       out.push(b);
     } else if (st === "offline") { const b = el("div", "banner bad"); b.append(el("b", "", "No connection")); out.push(b); }
     p.targets.forEach((t, i) => {
-      const c = card(t.host, i ? "var(--down)" : "var(--ping)", t.last == null ? (t.samples ? "lost" : "…") : ms(t.last));
-      const q = i === 0 ? quality(t) : null; if (q) c.firstChild.insertBefore(chip(q[0], q[1]), c.firstChild.lastChild);
-      c.append(spark(t.hist), kv([["Average", ms(t.avg)], ["Min / Max", `${ms(t.min)} / ${ms(t.max)}`], ["Jitter", ms(t.jitter)], ["Packet loss", t.loss.toFixed(1) + "%"]]));
+      const c = card(t.host, "activity", i ? "--net-a" : "--ping-a", i ? "--net-b" : "--ping-b", t.last == null ? (t.samples ? "lost" : "…") : ms(t.last));
+      const q = i === 0 ? quality(t) : null; if (q) $(".grow", c).replaceWith(chip(q[0], q[1]));
+      if (q) c.firstChild.insertBefore(el("div", "grow"), $(".cv", c));
+      const sp = sparkEl(i ? "var(--net-a)" : "var(--ping-a)"); sp.set(t.hist); c.append(sp, kvEl([["Average", ms(t.avg)], ["Min / Max", `${ms(t.min)} / ${ms(t.max)}`], ["Jitter", ms(t.jitter)], ["Packet loss", t.loss.toFixed(1) + "%"]]));
       out.push(c);
     });
-    if (p.dns.length) { const c = card("DNS latency"); c.append(list(p.dns.map((r) => [r.server + (r.system ? "  (system)" : ""), r.ms == null ? "no reply" : ms(r.ms)]))); out.push(c); }
+    if (!p.targets.length) out.push(tpl('<div class="empty"><b>No ping data yet</b>Hosts are probed every few seconds.</div>'));
+    if (p.dns.length) { const c = card("DNS latency", "globe", "--net-a", "--net-b"); c.append(listEl(p.dns.map((r) => [r.server + (r.system ? "  (system)" : ""), r.ms == null ? "no reply" : ms(r.ms)]))); out.push(c); }
     if (d.outages && d.outages.length) {
-      const c = card("Outages");
-      c.append(list(d.outages.map((o) => [new Date(o.start * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }), o.end ? (o.end === o.start ? "unknown length" : dur(o.end - o.start)) : "ongoing"]))); out.push(c);
+      const c = card("Outages", "bell", "--bad", "--disk-b");
+      c.append(listEl(d.outages.map((o) => [new Date(o.start * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }), o.end ? (o.end === o.start ? "unknown length" : dur(o.end - o.start)) : "ongoing"]))); out.push(c);
     }
     const ifs = d.snap.ifaces;
     if (ifs.length || p.public_ip) {
-      const c = card("Addresses"), rows = ifs.map((i) => [i.name, i.ips.join(", ")]);
+      const c = card("Addresses", "net", "--misc-a", "--misc-b"), rows = ifs.map((i) => [i.name, i.ips.join(", ")]);
       if (p.public_ip) rows.unshift(["Public", p.public_ip]);
-      c.append(list(rows)); out.push(c);
+      c.append(listEl(rows)); out.push(c);
     }
     $("#net-live").replaceChildren(...out);
+  }
+  async function loadDns() {
+    const info = await call("dns_info");
+    if (!ok(info)) return;
+    set($("#dns-svc"), info.service ? `${info.service} · ${info.interface}` : "no active service");
+    set($("#dns-cur"), info.servers.length ? "Using " + info.servers.join(", ") : "Using the system default");
+    $("#dns-sel").replaceChildren(...info.presets.map((x) => { const o = el("option", "", x === "default" ? "System default" : x); o.value = x; return o; }));
+  }
+  async function applyDns(cmd, args) {
+    const msg = $("#dns-msg"), btns = $$("#dns-card .btn");
+    btns.forEach((b) => (b.disabled = true)); msg.className = "msg"; msg.textContent = "Waiting for authorization…";
+    const r = await call(cmd, args);
+    btns.forEach((b) => (b.disabled = false));
+    if (ok(r) && typeof r === "string") { msg.textContent = r; loadDns(); } else { msg.className = "msg err"; msg.textContent = errText(r); }
+  }
+
+  // ---- Processes tab
+  async function pollProcs() {
+    const p = await call("procs");
+    if (!ok(p)) return;
+    const mk = (title, ico, a, b, rows, f) => { const c = card(title, ico, a, b); c.append(rows.length ? listEl(rows.map((r) => [clean(r.name), f(r)])) : el("div", "sub", "Nothing to show")); return c; };
+    const host = $("#p-proc"); let live = $("#proc-live");
+    if (!live) { live = el("div"); live.id = "proc-live"; live.style.display = "contents"; host.prepend(live); }
+    live.replaceChildren(
+      mk("Top CPU", "cpu", "--cpu-a", "--cpu-b", p.cpu, (r) => r.cpu.toFixed(1) + "%"),
+      mk("Top memory", "mem", "--mem-a", "--mem-b", p.mem, (r) => size(r.mem)),
+      mk("Top disk activity", "disk", "--disk-a", "--disk-b", p.disk.filter((r) => r.io > 0), (r) => rate(r.io) + "/s"),
+    );
+    if (!procsMoreBuilt) {
+      procsMoreBuilt = true;
+      const c = card("Network and energy", "activity", "--net-a", "--cpu-b"); c.append(el("div", "sub", "These need a short measurement (about 2 seconds)."));
+      const out = el("div", "list"), row = el("div", "pill");
+      row.append(
+        btn("Top network", async (b) => { b.disabled = true; const r = await call("top_net"); b.disabled = false; out.replaceChildren(...(ok(r) && r.length ? r.map((x) => liRow(clean(x.name), rate(x.bps) + "/s")) : [liRow("Nothing is using the network", "")])); }),
+        btn("Top energy", async (b) => { b.disabled = true; const r = await call("top_energy"); b.disabled = false; out.replaceChildren(...(ok(r) && r.length ? r.map((x) => liRow(clean(x.name), x.power.toFixed(1))) : [liRow("No data", "")])); }),
+      );
+      c.append(row, out); host.append(c);
+    }
+  }
+
+  // ---- Tools tab (built once)
+  function buildTools() {
+    const p = $("#p-tools");
+    const speed = card("Speed test", "gauge", "--net-a", "--cpu-b"), sOut = el("div", "msg", "Uses Apple's networkQuality. Takes about 20 seconds and some data."), sRow = el("div", "pill");
+    sRow.append(btn("Run speed test", async (b) => {
+      b.disabled = true; sOut.className = "msg"; sOut.textContent = "Measuring…";
+      const r = await call("speed_test"); b.disabled = false;
+      if (ok(r)) sOut.textContent = `↓ ${r.down_mbps.toFixed(0)} Mbit/s · ↑ ${r.up_mbps.toFixed(0)} Mbit/s${r.rpm ? " · " + r.rpm + " RPM" : ""}${r.rtt_ms ? " · " + r.rtt_ms.toFixed(0) + " ms idle latency" : ""}`;
+      else { sOut.className = "msg err"; sOut.textContent = errText(r); }
+    }, "primary", "play"));
+    speed.append(sRow, sOut);
+
+    const tr = card("Traceroute", "globe", "--ping-a", "--ping-b"), trIn = el("input"), trOut = el("div", "list"), trMsg = el("div", "msg"), trRow = el("div", "pill");
+    trIn.type = "text"; trIn.placeholder = "example.com"; trIn.value = "1.1.1.1";
+    trRow.append(trIn, btn("Trace", async (b) => {
+      b.disabled = true; trMsg.className = "msg"; trMsg.textContent = "Tracing (up to 45 s)…"; trOut.replaceChildren();
+      const r = await call("traceroute", { host: trIn.value }); b.disabled = false;
+      if (ok(r)) { trMsg.textContent = ""; trOut.replaceChildren(...r.map((h) => liRow(`${h.n}  ${h.ip || "*"}`, h.ms == null ? "" : ms(h.ms)))); } else { trMsg.className = "msg err"; trMsg.textContent = errText(r); }
+    }));
+    tr.append(trRow, trMsg, trOut);
+
+    const net = card("Network", "wifi", "--wifi-a", "--wifi-b"), nRow = el("div", "pill"), nMsg = el("div", "msg");
+    nRow.append(
+      btn("Wi-Fi off", async () => { const r = await call("wifi_power", { on: false }); nMsg.textContent = ok(r) || r == null ? "Wi-Fi switched off" : errText(r); }),
+      btn("Wi-Fi on", async () => { const r = await call("wifi_power", { on: true }); nMsg.textContent = ok(r) || r == null ? "Wi-Fi switched on" : errText(r); }),
+      btn("Flush DNS", async (b) => { b.disabled = true; nMsg.textContent = "Waiting for authorization…"; const r = await call("dns_flush"); b.disabled = false; nMsg.textContent = ok(r) ? r : errText(r); }),
+    );
+    net.append(nRow, nMsg);
+
+    const awake = card("Keep awake", "power", "--disk-a", "--disk-b"), aRow = el("div", "pill");
+    tools.awakeBtn = btn("Keep Mac awake", () => call("awake_set", { on: !tools.awake }));
+    aRow.append(tools.awakeBtn);
+    awake.append(el("div", "sub", "Stops the Mac and display from sleeping until you turn it off or quit."), aRow);
+
+    const timer = card("Timer", "clock", "--mem-a", "--mem-b"), tRow = el("div", "pill");
+    tools.timerVal = timer.cv;
+    [5, 10, 25, 45].forEach((m) => tRow.append(btn(m + " min", () => call("timer_start", { secs: m * 60 }))));
+    tRow.append(btn("Stop", () => call("timer_stop")));
+    timer.append(tRow, el("div", "sub", "Notifies you when it ends. Add the Timer module to the menu bar to watch it count down."));
+
+    tools.hide = card("Menu bar icons", "eyeoff", "--gpu-a", "--gpu-b"); tools.hideInfo = el("div", "sub");
+    const hRow = el("div", "pill");
+    hRow.append(btn("Hide", () => call("hide_mode", { mode: "hidden" })), btn("Reveal", () => call("hide_mode", { mode: "revealed" })), btn("Reveal all", () => call("hide_mode", { mode: "all" })));
+    tools.hide.append(tools.hideInfo, hRow);
+
+    const more = card("Barwatch", "info", "--misc-a", "--misc-b"), mMsg = el("div", "msg"), mRow = el("div", "pill");
+    mRow.append(
+      btn("Copy diagnostics", async () => { const r = await call("diagnostics"); mMsg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
+      btn("Check for updates", async (b) => {
+        b.disabled = true; mMsg.className = "msg"; mMsg.textContent = "Checking…"; const r = await call("update_check"); b.disabled = false;
+        if (ok(r)) { mMsg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer && r.url) mMsg.append(" ", btn("Open", () => call("open_url", { url: r.url }))); } else { mMsg.className = "msg err"; mMsg.textContent = errText(r); }
+      }),
+    );
+    more.append(mRow, mMsg);
+    p.append(speed, tr, net, awake, timer, tools.hide, more);
   }
 
   function render(d) {
     lastDash = d;
-    const s = d.snap, p = d.ping;
-    const first = p.targets.find((t) => t.last != null), state = p.captive.state;
-    const bad = d.paused ? "" : state === "offline" || (p.targets.length && !first && p.targets[0].samples > 0) ? "bad" : state === "portal" || (first && first.loss > 5) ? "warn" : "";
-    $("#dot").className = "dot " + bad;
-    setText("sub", d.paused ? "Paused" : `${s.host || ""}${s.uptime ? " · up " + uptime(s.uptime) : ""}`);
-    $("#b-pause").textContent = d.paused ? "Resume" : "Pause";
+    const p = d.ping, first = p.targets.find((t) => t.last != null), state = p.captive.state, s = d.snap;
+    let cls = "off", txt = "No data";
+    if (d.paused) { cls = "off"; txt = "Paused"; }
+    else if (state === "offline" || (p.targets.length && !first && p.targets[0].samples > 0)) { cls = "bad"; txt = "Offline"; }
+    else if (state === "portal") { cls = "warn"; txt = "Sign-in needed"; }
+    else if (first) { cls = first.loss > 5 ? "warn" : ""; txt = ms(first.last); }
+    const st = $("#status"); st.className = "status " + cls; set($("#status-txt"), txt);
+    set($("#sub"), d.paused ? "Monitoring paused" : `${s.host || "This Mac"}${s.uptime ? " · up " + uptime(s.uptime) : ""}`);
+    const pb = $("#b-pause"); const want = d.paused ? "play" : "pause"; if (pb.dataset.s !== want) { pb.dataset.s = want; pb.innerHTML = icon(want) + (d.paused ? "Resume" : "Pause"); }
     tools.awake = d.awake;
-    if (tools.awakeBtn) tools.awakeBtn.textContent = d.awake ? "Allow sleep again" : "Keep Mac awake";
-    if (tools.timerVal) tools.timerVal.textContent = d.timer ? mmss(d.timer[0]) : "";
-    if (tools.hideInfo) tools.hideInfo.textContent = d.hide === "hidden" ? "Icons are hidden." : d.hide === "revealed" ? "Hidden icons are revealed." : "All icons are shown.";
-    if (tab === "ov") $("#p-ov").replaceChildren(...overview(d));
+    if (tools.awakeBtn) set($("span", tools.awakeBtn), d.awake ? "Allow sleep again" : "Keep Mac awake");
+    if (tools.timerVal) set(tools.timerVal, d.timer ? mmss(d.timer[0]) : "");
+    if (tools.hideInfo) set(tools.hideInfo, d.hide === "hidden" ? "Icons are hidden." : d.hide === "revealed" ? "Hidden icons are revealed." : "All icons are shown.");
+    if (tab === "ov") updateOverview(d);
     if (tab === "net") renderNet(d);
   }
 
   // ------------------------------------------------------------ settings
   const MODS = [["cpu", "CPU"], ["mem", "Memory"], ["gpu", "GPU"], ["disk", "Disk"], ["net", "Network speed"], ["batt", "Battery"], ["ping", "Ping"], ["temp", "CPU temperature"], ["wifi", "Wi-Fi signal"], ["clock", "Clock"], ["timer", "Timer"]];
-  const STYLES = [["auto", "Auto"], ["bars", "Bar graph"], ["line", "Line graph"], ["gauge", "Gauge"], ["ring", "Ring"], ["text", "Text only"]];
+  const STYLES = [["auto", "Automatic"], ["text", "Text"], ["bars", "Bar graph"], ["line", "Line graph"], ["gauge", "Capsule"], ["ring", "Ring"]];
   const SYS = [[2, "Clock"], [8, "Control Center"], [6, "Wi-Fi"], [1, "Bluetooth"], [0, "Battery"], [5, "Sound"], [3, "Displays"], [4, "Keyboard"], [7, "Screen Mirroring"]];
   const SPEEDS = [[1, "1 s"], [2, "2 s"], [3, "3 s"], [5, "5 s"], [10, "10 s"], [30, "30 s"]];
-  let S = null, saveTimer = null;
+  const SECTIONS = [
+    ["general", "General", "sliders", "--misc-a", "--misc-b", "Start-up, Dock icon, clocks and monitoring."],
+    ["menubar", "Menu bar", "menubar", "--cpu-a", "--cpu-b", "Pick the modules, their order and how each one is drawn."],
+    ["ping", "Ping & DNS", "activity", "--ping-a", "--ping-b", "Hosts, packet loss measurement, DNS monitoring and captive portals."],
+    ["alerts", "Alerts", "bell", "--bad", "--disk-b", "Notifications when something needs your attention. Off by default."],
+    ["hide", "Hide icons", "eyeoff", "--gpu-a", "--gpu-b", "Tuck menu bar icons away until you ask for them."],
+    ["backup", "Backup", "archive", "--net-a", "--net-b", "Export, import or reset every setting."],
+    ["about", "About", "info", "--mem-a", "--mem-b", "Version, updates and how to script Barwatch."],
+  ];
+  let S = null, saveTimer = null, ctxData = {};
 
   function save() {
     clearTimeout(saveTimer);
@@ -379,26 +495,26 @@
       if (ok(r)) { S = r; flash("Saved"); } else flash("Could not save: " + errText(r));
     }, 250);
   }
-  function flash(t) { const f = $("#saved"); f.textContent = t; f.classList.add("on"); clearTimeout(flash.t); flash.t = setTimeout(() => f.classList.remove("on"), 1600); }
+  function flash(t) { const f = $("#saved"); if (!f) return; f.textContent = t; f.classList.add("on"); clearTimeout(flash.t); flash.t = setTimeout(() => f.classList.remove("on"), 1600); }
   function row(title, sub, control) {
     const r = el("div", "set"), t = el("div", "t", title);
     if (sub) t.append(el("small", "", sub));
     r.append(t); if (control) r.append(control); return r;
   }
-  function toggle(get, set) { const i = el("input", "sw"); i.type = "checkbox"; i.checked = !!get(); i.addEventListener("change", () => { set(i.checked); save(); }); return i; }
-  function select(opts, get, set) {
+  function toggle(get, setv) { const i = el("input", "sw"); i.type = "checkbox"; i.checked = !!get(); i.addEventListener("change", () => { setv(i.checked); save(); }); return i; }
+  function select(opts, get, setv) {
     const s = el("select"); opts.forEach(([v, l]) => { const o = el("option", "", l); o.value = v; s.append(o); });
-    s.value = String(get()); s.addEventListener("change", () => { set(typeof opts[0][0] === "number" ? Number(s.value) : s.value); save(); }); return s;
+    s.value = String(get()); s.addEventListener("change", () => { setv(typeof opts[0][0] === "number" ? Number(s.value) : s.value); save(); }); return s;
   }
-  function number(get, set, min, max, suffix) {
+  function number(get, setv, min, max, suffix) {
     const w = el("span", "numwrap"), i = el("input"); i.type = "number"; i.min = min; i.max = max; i.value = get();
-    i.addEventListener("change", () => { set(Number(i.value)); save(); }); w.append(i); if (suffix) w.append(el("span", "mut small", " " + suffix)); return w;
+    i.addEventListener("change", () => { setv(Number(i.value)); save(); }); w.append(i); if (suffix) w.append(el("span", "mut small", " " + suffix)); return w;
   }
-  function text(get, set, ph) { const i = el("input"); i.type = "text"; i.value = get(); i.placeholder = ph || ""; i.addEventListener("change", () => { set(i.value); save(); }); return i; }
-  const group = (title, ...rows) => { const c = el("section", "card"); if (title) c.append(el("h2", "gh", title)); c.append(...rows); return c; };
-  const note = (t) => el("div", "msg", t);
+  function text(get, setv, ph) { const i = el("input"); i.type = "text"; i.value = get(); i.placeholder = ph || ""; i.addEventListener("change", () => { setv(i.value); save(); }); return i; }
+  const group = (title, ...rows) => { const c = el("section", "group"); if (title) c.append(el("h2", "", title)); c.append(...rows); return c; };
+  const note = (t, err) => el("div", "msg" + (err ? " err" : ""), t);
 
-  function menuBarGroup() {
+  function menuBarGroups() {
     const order = () => [...S.bar, ...MODS.map((m) => m[0]).filter((m) => !S.bar.includes(m))];
     const wrap = el("div", "mods2");
     const redraw = () => {
@@ -413,63 +529,67 @@
       }));
     };
     redraw();
-    const sel = el("select"); [["items", "Separate items"], ["single", "Single item"]].forEach(([v, l]) => { const o = el("option", "", l); o.value = v; sel.append(o); });
+    const sel = el("select"); [["items", "Separate items"], ["single", "One combined item"]].forEach(([v, l]) => { const o = el("option", "", l); o.value = v; sel.append(o); });
     sel.value = S.bar_mode || "items"; sel.addEventListener("change", () => { S.bar_mode = sel.value; save(); });
     const modsRow = el("div", "set col"); modsRow.append(el("div", "t", "Modules, order and widget style"), wrap);
-    return group("Menu bar",
-      row("Style", "One item per module like Stats, or one combined item", sel),
-      row("Show labels", "CPU 12% instead of 12%", toggle(() => S.bar_labels, (v) => (S.bar_labels = v))),
-      row("Update every", "Longer intervals use less energy", select(SPEEDS, () => S.bar_interval_s, (v) => (S.bar_interval_s = v))),
-      modsRow,
-      row("Items not showing?", "macOS 26 and later ask you to allow each app under System Settings › Menu Bar. A full menu bar also hides items: show fewer modules.", btn("Open Menu Bar settings", () => call("open_menubar_settings"))));
+    return [
+      group("Layout",
+        row("Style", "One item per module like Stats, or everything in one item", sel),
+        row("Show labels", "A small CPU / RAM label above each value", toggle(() => S.bar_labels, (v) => (S.bar_labels = v))),
+        row("Update every", "Longer intervals use less energy", select(SPEEDS, () => S.bar_interval_s, (v) => (S.bar_interval_s = v)))),
+      group("Modules", modsRow),
+      group("Troubleshooting", row("Items not showing?", "macOS 26 and later ask you to allow each app under System Settings › Menu Bar. A full menu bar also hides items: show fewer modules.", btn("Open Menu Bar settings", () => call("open_menubar_settings")))),
+    ];
   }
 
-  function alertsGroup() {
-    const A = S.alerts;
-    const rule = (title, sub, key, suffix, min, max) => row(title, sub, number(() => A[key], (v) => (A[key] = v), min, max, suffix));
-    return group("Alerts",
-      row("Notifications", "Off by default. Delivered through macOS notifications.", toggle(() => A.enabled, (v) => (A.enabled = v))),
-      rule("CPU above", "Sustained, not a spike. 0 = off", "cpu_pct", "%", 0, 100),
-      rule("…for at least", null, "cpu_secs", "s", 5, 3600),
-      row("Memory pressure critical", null, toggle(() => A.mem_critical, (v) => (A.mem_critical = v))),
-      rule("Disk free below", "0 = off", "disk_free_pct", "%", 0, 90),
-      rule("Battery below", "Only while on battery. 0 = off", "battery_low", "%", 0, 90),
-      row("Battery full", "When it reaches 100% on the charger", toggle(() => A.battery_full, (v) => (A.battery_full = v))),
-      rule("CPU temperature above", "0 = off", "temp_c", "°C", 0, 120),
-      rule("Average ping above", "0 = off", "ping_ms", "ms", 0, 5000),
-      rule("Packet loss above", "0 = off", "loss_pct", "%", 0, 100),
-      row("Network outage", "Every host stopped answering, and when it is back", toggle(() => A.outage, (v) => (A.outage = v))),
-      row("Captive portal", null, toggle(() => A.captive, (v) => (A.captive = v))),
-      rule("Quiet time between repeats", null, "cooldown_min", "min", 1, 1440));
+  function alertsGroups() {
+    const A = S.alerts, rule = (title, sub, key, suffix, min, max) => row(title, sub, number(() => A[key], (v) => (A[key] = v), min, max, suffix));
+    return [
+      group("Notifications", row("Enable alerts", "Delivered through macOS notifications", toggle(() => A.enabled, (v) => (A.enabled = v))), rule("Quiet time between repeats", null, "cooldown_min", "min", 1, 1440)),
+      group("System",
+        rule("CPU above", "Sustained, not a spike. 0 = off", "cpu_pct", "%", 0, 100), rule("…for at least", null, "cpu_secs", "s", 5, 3600),
+        row("Memory pressure critical", null, toggle(() => A.mem_critical, (v) => (A.mem_critical = v))),
+        rule("Disk free below", "0 = off", "disk_free_pct", "%", 0, 90), rule("CPU temperature above", "0 = off", "temp_c", "°C", 0, 120)),
+      group("Battery", rule("Battery below", "Only while on battery. 0 = off", "battery_low", "%", 0, 90), row("Battery full", "When it reaches 100% on the charger", toggle(() => A.battery_full, (v) => (A.battery_full = v)))),
+      group("Network", rule("Average ping above", "0 = off", "ping_ms", "ms", 0, 5000), rule("Packet loss above", "0 = off", "loss_pct", "%", 0, 100),
+        row("Network outage", "Every host stopped answering, and when it is back", toggle(() => A.outage, (v) => (A.outage = v))), row("Captive portal", null, toggle(() => A.captive, (v) => (A.captive = v)))),
+    ];
   }
 
-  function pingGroup() {
-    return group("Ping & DNS",
-      row("Hosts", "Up to four, comma separated. Use tcp:host:443 for hosts that drop ping.", text(() => S.ping_hosts.join(", "), (v) => (S.ping_hosts = v.split(",")), "1.1.1.1, 8.8.8.8")),
-      row("Ping every", null, select(SPEEDS, () => S.ping_interval_s, (v) => (S.ping_interval_s = v))),
-      row("Warn above", "Shows ⚠ in the menu bar", number(() => S.ping_warn_ms, (v) => (S.ping_warn_ms = v), 10, 5000, "ms")),
-      row("Loss window", "Probes used for loss, average and jitter", number(() => S.loss_window, (v) => (S.loss_window = v), 10, 500)),
-      row("Packet loss measurement", "Passive uses the regular probes. Active sends short bursts.", select([["passive", "Passive"], ["active", "Active bursts"]], () => S.loss_mode, (v) => (S.loss_mode = v))),
-      row("Burst every", "Active mode only", number(() => S.active_interval_s, (v) => (S.active_interval_s = v), 5, 600, "s")),
-      row("Burst size", "Active mode only", number(() => S.active_burst, (v) => (S.active_burst = v), 2, 20, "probes")),
-      row("Probe DNS resolvers", "Latency of your resolvers and 1.1.1.1 / 8.8.8.8 / 9.9.9.9", toggle(() => S.dns_probe, (v) => (S.dns_probe = v))),
-      row("Detect captive portals", "Asks captive.apple.com once a minute", toggle(() => S.captive_check, (v) => (S.captive_check = v))),
-      row("Revert DNS on captive portals", "Switch to the default DNS while a portal is up, restore afterwards. Asks for your password each time.", toggle(() => S.dns_auto_revert, (v) => (S.dns_auto_revert = v))),
-      row("Show public IP", "Asks api.ipify.org every 10 minutes (off by default)", toggle(() => S.public_ip, (v) => (S.public_ip = v))));
+  function pingGroups() {
+    return [
+      group("Probing",
+        row("Hosts", "Up to four, comma separated. Use tcp:host:443 for hosts that drop ping.", text(() => S.ping_hosts.join(", "), (v) => (S.ping_hosts = v.split(",")), "1.1.1.1, 8.8.8.8")),
+        row("Ping every", null, select(SPEEDS, () => S.ping_interval_s, (v) => (S.ping_interval_s = v))),
+        row("Warn above", "Marks the menu bar item as slow", number(() => S.ping_warn_ms, (v) => (S.ping_warn_ms = v), 10, 5000, "ms")),
+        row("Loss window", "Probes used for loss, average and jitter", number(() => S.loss_window, (v) => (S.loss_window = v), 10, 500))),
+      group("Packet loss",
+        row("Measurement", "Passive uses the regular probes. Active sends short bursts.", select([["passive", "Passive"], ["active", "Active bursts"]], () => S.loss_mode, (v) => (S.loss_mode = v))),
+        row("Burst every", "Active mode only", number(() => S.active_interval_s, (v) => (S.active_interval_s = v), 5, 600, "s")),
+        row("Burst size", "Active mode only", number(() => S.active_burst, (v) => (S.active_burst = v), 2, 20, "probes"))),
+      group("DNS and portals",
+        row("Probe DNS resolvers", "Latency of your resolvers and 1.1.1.1 / 8.8.8.8 / 9.9.9.9", toggle(() => S.dns_probe, (v) => (S.dns_probe = v))),
+        row("Detect captive portals", "Asks captive.apple.com once a minute", toggle(() => S.captive_check, (v) => (S.captive_check = v))),
+        row("Revert DNS on captive portals", "Switch to the default DNS while a portal is up, restore afterwards. Asks for your password each time.", toggle(() => S.dns_auto_revert, (v) => (S.dns_auto_revert = v))),
+        row("Show public IP", "Asks api.ipify.org every 10 minutes (off by default)", toggle(() => S.public_ip, (v) => (S.public_ip = v)))),
+    ];
   }
 
-  function hideGroup(hide, apps) {
-    const H = S.hide;
-    if (!ok(hide)) return null;
-    const rows = [note(hide.note)];
-    rows.push(row("Hide menu bar icons", "Hidden apps come back on reveal. Visible apps never hide.", toggle(() => H.enabled, (v) => (H.enabled = v))));
-    rows.push(row("Hide again after", "After a reveal", select([[0, "Never"], [3, "3 s"], [5, "5 s"], [10, "10 s"], [30, "30 s"], [60, "1 min"]], () => H.auto_rehide_s, (v) => (H.auto_rehide_s = v))));
-    rows.push(row("Hide again when I click elsewhere", null, toggle(() => H.click_away, (v) => (H.click_away = v))));
-    rows.push(row("Reveal on hover", "Rest the pointer in the right part of the menu bar", toggle(() => H.hover, (v) => (H.hover = v))));
-    rows.push(row("Hover delay", null, number(() => H.hover_delay_ms, (v) => (H.hover_delay_ms = v), 100, 2000, "ms")));
-    rows.push(row("Chevron in the menu bar", "Click reveals or hides, double-click reveals everything", toggle(() => H.chevron, (v) => (H.chevron = v))));
-    rows.push(row("Chevron style", null, select([["chevron", "Chevrons"], ["arrow", "Arrow"], ["dots", "Dots"], ["eye", "Eye"]], () => H.chevron_style, (v) => (H.chevron_style = v))));
-    rows.push(note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘. open the dashboard"));
+  function hideGroups() {
+    const { hide, apps } = ctxData, H = S.hide;
+    if (!ok(hide)) return [group(null, note("Could not read the hide status."))];
+    if (!hide.supported) return [group("Not available", row("Needs macOS 27 or later", "macOS 27 hides menu bar items per app through a system mechanism that older versions do not have.", null))];
+    const out = [group("Hiding",
+      note(hide.note),
+      row("Hide menu bar icons", "Hidden apps come back on reveal. Visible apps never hide.", toggle(() => H.enabled, (v) => (H.enabled = v))),
+      row("Hide again after", "After a reveal", select([[0, "Never"], [3, "3 s"], [5, "5 s"], [10, "10 s"], [30, "30 s"], [60, "1 min"]], () => H.auto_rehide_s, (v) => (H.auto_rehide_s = v))),
+      row("Hide again when I click elsewhere", null, toggle(() => H.click_away, (v) => (H.click_away = v))))];
+    out.push(group("Reveal",
+      row("Reveal on hover", "Rest the pointer in the right part of the menu bar", toggle(() => H.hover, (v) => (H.hover = v))),
+      row("Hover delay", null, number(() => H.hover_delay_ms, (v) => (H.hover_delay_ms = v), 100, 2000, "ms")),
+      row("Chevron in the menu bar", "Click reveals or hides, double-click reveals everything", toggle(() => H.chevron, (v) => (H.chevron = v))),
+      row("Chevron style", null, select([["chevron", "Chevrons"], ["arrow", "Arrow"], ["dots", "Dots"], ["eye", "Eye"]], () => H.chevron_style, (v) => (H.chevron_style = v))),
+      note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘. open the dashboard")));
     if (apps) {
       const sect = (id) => (H.visible.includes(id) ? "visible" : H.always_hidden.includes(id) ? "always" : "hidden");
       const box = el("div", "apps");
@@ -480,83 +600,114 @@
           if (v === "visible") H.visible.push(a.id); else if (v === "always") H.always_hidden.push(a.id);
         })); box.append(r);
       });
-      const r1 = el("div", "set col"); r1.append(el("div", "t", "Layout: which section is each app in?"), box); rows.push(r1);
+      const r1 = el("div", "set col"); r1.append(el("div", "t", "Which section is each app in?"), box);
       const sys = el("div", "mods");
       SYS.forEach(([id, label]) => {
         const l = el("label"), i = el("input"); i.type = "checkbox"; i.checked = H.system_items.includes(id);
         i.addEventListener("change", () => { H.system_items = H.system_items.filter((x) => x !== id); if (i.checked) H.system_items.push(id); save(); });
         l.append(i, document.createTextNode(label)); sys.append(l);
       });
-      const r2 = el("div", "set col"); r2.append(el("div", "t", "System items that stay visible"), sys); rows.push(r2);
+      const r2 = el("div", "set col"); r2.append(el("div", "t", "System items that stay visible"), sys);
+      out.push(group("Layout", r1, r2));
     }
     const now = el("div", "pill");
     [["hidden", "Hide now"], ["revealed", "Reveal"], ["all", "Reveal all"]].forEach(([m, label]) => now.append(btn(label, async () => { const r = await call("hide_mode", { mode: m }); flash(ok(r) ? "Done" : errText(r)); })));
-    rows.push(row("Right now", null, now));
     const spacing = el("input"); spacing.type = "range"; spacing.min = 1; spacing.max = 16; spacing.value = 6;
     const sp = el("div", "pill");
     sp.append(spacing, btn("Apply", async () => { const r = await call("icon_spacing_set", { px: Number(spacing.value) }); flash(ok(r) ? "Saved" : errText(r)); }), btn("Reset", async () => { const r = await call("icon_spacing_set", { px: null }); flash(ok(r) ? "Reset" : errText(r)); }));
-    rows.push(row("Tighter menu bar icons (experimental)", "Gap between all menu bar icons. Takes effect after you log out and in.", sp));
-    return group("Hide menu bar icons", ...rows);
+    out.push(group("Now", row("Right now", null, now), row("Tighter menu bar icons (experimental)", "Gap between all menu bar icons. Takes effect after you log out and in.", sp)));
+    return out;
   }
 
-  function backupGroup() {
+  function backupGroups() {
     const ta = el("textarea"), msg = el("div", "msg"), bar2 = el("div", "pill"), wrap = el("div", "set col");
-    ta.rows = 6; ta.placeholder = "Paste exported settings here to import them";
+    ta.rows = 7; ta.placeholder = "Paste exported settings here to import them";
     bar2.append(
       btn("Export", async () => { const r = await call("settings_export"); if (ok(r)) { ta.value = r; msg.textContent = (await copyText(r)) ? "Copied to the clipboard" : "Select and copy the text"; } }),
-      btn("Import", async () => { const r = await call("settings_import", { json: ta.value }); if (ok(r)) { msg.className = "msg"; msg.textContent = "Imported. Reopen settings to see everything."; S = r; } else { msg.className = "msg err"; msg.textContent = errText(r); } }),
-      btn("Reset to defaults", async () => { if (!confirm("Reset every Barwatch setting?")) return; const r = await call("settings_reset"); msg.textContent = ok(r) ? "Reset. Reopen settings to see the defaults." : errText(r); }),
+      btn("Import", async () => { const r = await call("settings_import", { json: ta.value }); if (ok(r)) { msg.className = "msg"; msg.textContent = "Imported."; S = r; } else { msg.className = "msg err"; msg.textContent = errText(r); } }),
+      btn("Reset to defaults", async () => { if (!confirm("Reset every Barwatch setting?")) return; const r = await call("settings_reset"); if (ok(r)) { S = r; msg.textContent = "Reset to defaults."; } else msg.textContent = errText(r); }, "danger"),
     );
     wrap.append(ta, bar2, msg);
-    return group("Backup", wrap);
+    return [group("Settings file", wrap)];
   }
 
-  function aboutGroup(version) {
+  function aboutGroups() {
     const msg = el("div", "msg"), bar2 = el("div", "pill");
     bar2.append(
       btn("Check for updates", async (b) => {
         b.disabled = true; msg.className = "msg"; msg.textContent = "Checking…"; const r = await call("update_check"); b.disabled = false;
         if (ok(r)) { msg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer && r.url) msg.append(" ", btn("Open", () => call("open_url", { url: r.url }))); } else { msg.className = "msg err"; msg.textContent = errText(r); }
-      }),
+      }, "primary"),
       btn("Copy diagnostics", async () => { const r = await call("diagnostics"); msg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
       btn("GitHub", () => call("open_url", { url: "https://github.com/OLLAMA123/barwatch" })),
     );
-    const cli = el("pre", "cli", "barwatch toggle · reveal-all · hide · open · awake · timer 25 · status\nbarwatch://toggle   barwatch://timer?minutes=25");
-    return group("About", row("Barwatch " + (version || ""), "One tiny menu bar app: hide icons, ping, system stats. GPL-3.0-or-later.", null), bar2, msg, row("Command line and URLs", "Bind them to Shortcuts, Raycast or BetterTouchTool.", null), cli);
+    const cli = el("pre", "cli", "barwatch toggle · reveal-all · hide · open · awake · timer 25 · status\nopen barwatch://toggle    open barwatch://timer?minutes=25");
+    const about = group("Barwatch " + (ctxData.version || ""), row("One tiny menu bar app", "Hide icons, watch your network, monitor your Mac. GPL-3.0-or-later.", null), (() => { const w = el("div", "set col"); w.append(bar2, msg); return w; })());
+    return [about, group("Scripting", row("Command line and URLs", "Bind them to Shortcuts, Raycast or BetterTouchTool.", null), (() => { const w = el("div", "set col"); w.append(cli); return w; })())];
   }
 
+  function generalGroups() {
+    const login = el("input", "sw"); login.type = "checkbox"; login.checked = ctxData.auto === true;
+    login.addEventListener("change", async () => { const r = await call("autostart_set", { on: login.checked }); if (r && r.__error) { login.checked = !login.checked; flash("Could not change login item"); } else flash("Saved"); });
+    const out = [];
+    if (window.__WELCOME) {
+      const w = tpl(`<div class="hero-card"><div><h2>Welcome to Barwatch</h2><p>Your Mac, at a glance, in about 21 MB.</p><ol><li>CPU, memory and ping now live in your menu bar, top right.</li><li>Click any of them for the dashboard, right-click for the menu.</li><li>Nothing there? Allow Barwatch under <b>System Settings › Menu Bar</b>.</li></ol><div class="pill" data-r="act"></div></div><img src="logo.png" alt=""></div>`);
+      const act = $("[data-r=act]", w);
+      act.append(btn("Open Menu Bar settings", () => call("open_menubar_settings")), btn("Got it", async () => { await call("settings_set", { settings: S }); closeWindow(); }, "primary"));
+      out.push(w);
+    }
+    out.push(
+      group("Start-up",
+        row("Launch at login", null, login),
+        row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v)))),
+      group("Monitoring",
+        row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
+        row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo"))),
+    );
+    return out;
+  }
+
+  const BUILDERS = { general: generalGroups, menubar: menuBarGroups, ping: pingGroups, alerts: alertsGroups, hide: hideGroups, backup: backupGroups, about: aboutGroups };
+
   async function buildSettings() {
-    root.className = "settings";
+    document.body.classList.add("solid", "settings-body");
     S = await call("settings_get");
     if (!ok(S)) { root.textContent = "Could not load settings: " + errText(S); return; }
     S.clocks = S.clocks || []; S.widgets = S.widgets || {};
     const [auto, hide, dash] = await Promise.all([call("autostart_get"), call("hide_status"), call("dash")]);
     const apps = ok(hide) && hide.supported ? await call("running_apps") : null;
-    const login = el("input", "sw"); login.type = "checkbox"; login.checked = auto === true;
-    login.addEventListener("change", async () => { const r = await call("autostart_set", { on: login.checked }); if (r && r.__error) { login.checked = !login.checked; flash("Could not change login item"); } else flash("Saved"); });
+    ctxData = { auto, hide, apps, version: ok(dash) ? dash.version : "" };
 
-    const general = group("General",
-      row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
-      row("Launch at login", null, login),
-      row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v))),
-      row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo")));
-    const sections = [el("h1", "", "Barwatch"), menuBarGroup(), general, pingGroup(), alertsGroup()];
-    const hg = hideGroup(hide, apps); if (hg) sections.push(hg);
-    sections.push(backupGroup(), aboutGroup(ok(dash) ? dash.version : ""));
-    const saved = el("div", "saved"); saved.id = "saved";
-    root.append(...sections, saved);
+    const shell = tpl(`<div class="shell"><aside class="side"><div class="brand"><img src="logo.png" alt=""><div><b>Barwatch</b><span data-r="ver"></span></div></div><div data-r="nav" style="display:contents"></div></aside><div class="content" data-r="content"></div></div>`);
+    const r = refs(shell); set(r.ver, ctxData.version ? "Version " + ctxData.version : "");
+    const show = (id) => {
+      const [, title, , , , lead] = SECTIONS.find((s) => s[0] === id);
+      $$(".nav", shell).forEach((n) => n.classList.toggle("on", n.dataset.id === id));
+      r.content.replaceChildren(el("h1", "", title), el("p", "lead", lead), ...BUILDERS[id]());
+      r.content.scrollTop = 0;
+      try { sessionStorage.setItem("bw-section", id); } catch (_) { /* private mode */ }
+    };
+    SECTIONS.forEach(([id, title, ico, a, b]) => {
+      const n = tpl(`<button class="nav" data-id="${id}">${badge(ico, a, b)}<span></span></button>`); $("span", n).textContent = title; n.addEventListener("click", () => show(id)); r.nav.append(n);
+    });
+    root.replaceChildren(shell, Object.assign(el("div", "saved"), { id: "saved" }));
+    let start = "general"; try { start = window.__WELCOME ? "general" : sessionStorage.getItem("bw-section") || "general"; } catch (_) { /* ignore */ }
+    show(SECTIONS.some((s) => s[0] === start) ? start : "general");
   }
 
   // ------------------------------------------------------------ boot
   let clocksCache = null;
+  // The window stays hidden until the first frame exists (no white flash).
+  const shown = () => { if (shown.done) return; shown.done = true; requestAnimationFrame(() => requestAnimationFrame(() => native("popover_ready"))); };
   async function tick() {
     const d = await call("dash");
-    if (!ok(d)) return;
+    if (!ok(d)) { if (!lastDash) { set($("#sub"), "Can't reach the menu bar app"); shown(); } return; }
     clocksCache ??= call("settings_get");
     const s = await clocksCache;
     d.clocks = ok(s) ? s.clocks || [] : [];
     if (smart == null) { smart = ""; call("smart").then((r) => { if (ok(r) && r) smart = r; }); }
     render(d);
+    shown();
   }
   if (VIEW === "settings") buildSettings();
   else { buildPopover(); tick(); setInterval(tick, 1000); }

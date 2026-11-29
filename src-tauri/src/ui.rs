@@ -11,8 +11,8 @@ use std::{
 };
 use tauri::{AppHandle, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
-const POP_W: f64 = 372.0;
-const POP_H: f64 = 620.0;
+const POP_W: f64 = 400.0;
+const POP_H: f64 = 660.0;
 
 // ------------------------------------------------------------------ tray process side
 
@@ -25,6 +25,15 @@ pub fn parse_anchor(s: &str) -> Option<[f64; 4]> {
 /// Opens the dashboard (`popover`) or the settings window. The dashboard toggles; opening
 /// settings again restarts it, which brings it to the front.
 pub fn open(app: &AppHandle, kind: &'static str, anchor: Option<Rect>) {
+    open_with(app, kind, anchor, false);
+}
+
+/// First launch: the settings window with a short welcome on top.
+pub fn welcome(app: &AppHandle) {
+    open_with(app, "settings", None, true);
+}
+
+fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome: bool) {
     let st = app.state::<AppState>();
     let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
     if let Some(pid) = lock(slot).take() {
@@ -40,6 +49,9 @@ pub fn open(app: &AppHandle, kind: &'static str, anchor: Option<Rect>) {
     let Ok(exe) = std::env::current_exe() else { return };
     let mut cmd = Command::new(exe);
     cmd.arg("--ui").arg(kind).env("BARWATCH_SOCK", rpc::socket_path()).stdin(Stdio::null()).stdout(Stdio::null());
+    if welcome {
+        cmd.arg("--welcome");
+    }
     if let Some(r) = anchor.or_else(|| bar::anchor(&lock(&st.bar))) {
         let (p, s): (PhysicalPosition<f64>, tauri::PhysicalSize<f64>) = (r.position.to_physical(1.0), r.size.to_physical(1.0));
         cmd.arg("--anchor").arg(format!("{},{},{},{}", p.x, p.y, s.width, s.height));
@@ -93,12 +105,81 @@ async fn rpc(cmd: String, args: Option<Value>) -> Result<Value, String> {
     rpc::call(&cmd, args.unwrap_or(Value::Null)).await
 }
 
+#[tauri::command]
+fn close_window(w: tauri::WebviewWindow) {
+    let _ = w.close();
+}
+
+/// The dashboard stays hidden until its first frame exists (no white flash); the page calls this
+/// once it has rendered. Idempotent, so the start-up fallback below can call it too.
+#[tauri::command]
+fn popover_ready(w: tauri::WebviewWindow) {
+    if w.is_visible().unwrap_or(true) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    round_corners(&w, 14.0);
+    let _ = w.show();
+    let _ = w.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        // The shadow follows the drawn shape, so refresh it once the first frame is on screen.
+        let w2 = w.clone();
+        let _ = thread::Builder::new().name("bw-shadow".into()).stack_size(64 * 1024).spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(120));
+            let w3 = w2.clone();
+            let _ = w2.run_on_main_thread(move || invalidate_shadow(&w3));
+        });
+    }
+}
+
+/// Rounded, borderless, shadowed panel with public AppKit calls only: a clear window whose
+/// layer-backed content view clips the web view to a rounded rectangle.
+#[cfg(target_os = "macos")]
+fn round_corners(w: &tauri::WebviewWindow, radius: f64) {
+    use objc2::{
+        class, msg_send,
+        runtime::{AnyObject, Bool},
+    };
+    let Ok(ptr) = w.ns_window() else { return };
+    // SAFETY: `ptr` is this process's live NSWindow and we are on the main thread (a sync
+    // command); every message is a documented NSWindow / NSView / CALayer setter or getter.
+    unsafe {
+        let win = ptr.cast::<AnyObject>();
+        let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+        let _: () = msg_send![win, setOpaque: Bool::NO];
+        let _: () = msg_send![win, setBackgroundColor: clear];
+        let _: () = msg_send![win, setHasShadow: Bool::YES];
+        let view: *mut AnyObject = msg_send![win, contentView];
+        if view.is_null() {
+            return;
+        }
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: radius];
+            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn invalidate_shadow(w: &tauri::WebviewWindow) {
+    use objc2::{msg_send, runtime::AnyObject};
+    if let Ok(ptr) = w.ns_window() {
+        // SAFETY: main thread (run_on_main_thread), live NSWindow.
+        unsafe {
+            let _: () = msg_send![ptr.cast::<AnyObject>(), invalidateShadow];
+        }
+    }
+}
+
 /// Left edge of the dashboard: centred under the status item, kept `margin` inside the monitor.
 pub fn popover_x(anchor_x: f64, anchor_w: f64, win_w: f64, mon_x: f64, mon_w: f64, margin: f64) -> f64 {
     (anchor_x + anchor_w / 2.0 - win_w / 2.0).clamp(mon_x + margin, (mon_x + mon_w - win_w - margin).max(mon_x + margin))
 }
 
-pub fn run_child(kind: &str, anchor: Option<[f64; 4]>) {
+pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool) {
     // Never outlive the tray process (it may be killed without a chance to clean up).
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
@@ -111,12 +192,12 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>) {
     });
     let popover = kind == "popover";
     let tauri_app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![rpc])
+        .invoke_handler(tauri::generate_handler![rpc, close_window, popover_ready])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let label = if popover { "popover" } else { "settings" };
-            let script = format!("window.__VIEW='{label}'");
+            let script = format!("window.__VIEW='{label}';{}", if welcome { "window.__WELCOME=true;" } else { "" });
             let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())).initialization_script(&script);
             let w = if popover {
                 builder
@@ -129,7 +210,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>) {
                     .visible(false)
                     .build()?
             } else {
-                builder.title("Barwatch Settings").inner_size(560.0, 720.0).min_inner_size(480.0, 520.0).center().build()?
+                builder.title("Barwatch").inner_size(800.0, 600.0).min_inner_size(660.0, 460.0).center().build()?
             };
             if popover {
                 if let Some(a) = anchor {
@@ -148,9 +229,16 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>) {
                         let _ = w2.close();
                     }
                 });
-                let _ = w.show();
+                // The page shows the window once it has drawn; if it never does (script error), show it anyway.
+                let w3 = w.clone();
+                let _ = thread::Builder::new().name("bw-show".into()).stack_size(64 * 1024).spawn(move || {
+                    thread::sleep(std::time::Duration::from_millis(2000));
+                    let w4 = w3.clone();
+                    let _ = w3.run_on_main_thread(move || popover_ready(w4));
+                });
+            } else {
+                let _ = w.set_focus();
             }
-            let _ = w.set_focus();
             Ok(())
         })
         .build(crate::context())

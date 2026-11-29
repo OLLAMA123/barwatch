@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **Menu bar**: new compact widgets (fixed width, template images) with rings, capsules, bar and line graphs, drawn natively instead of wide image items.
+- **Dashboard**: redesigned with icon tabs, ring and sparkline cards, light and dark, a rounded native panel that appears once its first frame is drawn.
+- **Settings**: sidebar layout, first-run welcome, module list with a widget style per module.
+- **Release**: styled DMG (universal, ad-hoc signed) built and published by the Release workflow.
+
 ## 0.1.0
 
 First release: one menu bar app that merges Dimble, PingBar and Stats.

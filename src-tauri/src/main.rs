@@ -98,7 +98,7 @@ fn main() {
         Some("--ui") => {
             let kind = args.get(2).map_or("popover", String::as_str);
             let anchor = args.iter().position(|a| a == "--anchor").and_then(|j| args.get(j + 1)).and_then(|s| ui::parse_anchor(s));
-            ui::run_child(kind, anchor);
+            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"));
         }
         Some("--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("barwatch {}", env!("CARGO_PKG_VERSION")),

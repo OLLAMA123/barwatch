@@ -21,11 +21,6 @@ pub fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
 }
 
-/// Left-pads with figure spaces (U+2007, as wide as a digit) so menu bar text keeps its width.
-pub fn pad(s: &str, width: usize) -> String {
-    format!("{}{s}", "\u{2007}".repeat(width.saturating_sub(s.chars().count())))
-}
-
 /// Percentage without decimals: `12%`.
 pub fn pct(v: f32) -> String {
     format!("{:.0}%", if v.is_finite() { v.clamp(0.0, 999.0) } else { 0.0 })
@@ -61,7 +56,5 @@ mod tests {
         assert_eq!(pct(f32::NAN), "0%");
         assert_eq!(ms(4.24), "4.2ms");
         assert_eq!(ms(230.4), "230ms");
-        assert_eq!(pad("5%", 3), "\u{2007}5%");
-        assert_eq!(pad("100%", 3), "100%");
     }
 }
