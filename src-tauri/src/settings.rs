@@ -10,6 +10,11 @@ pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
 /// Dashboard backdrop: opaque (small), classic blur or real Liquid Glass (macOS 26+); the two translucent ones need a transparent page, which costs GPU memory.
 pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
+/// What closing the lid does while the lid action is armed (Lidkill's modes, minus the
+/// no-flush `nuke`, which can lose data).
+pub const LID_ACTIONS: [&str; 4] = ["poweroff", "reboot", "hard", "hard-restart"];
+/// Power source the lid action is limited to.
+pub const LID_WHEN: [&str; 3] = ["any", "battery", "ac"];
 /// What happens when a timed keep-awake session runs out.
 pub const END_ACTIONS: [&str; 3] = ["none", "display", "sleep"];
 
@@ -87,6 +92,52 @@ impl AwakeSettings {
             list.retain(|s| !s.is_empty());
             dedupe(list);
             list.truncate(10);
+        }
+    }
+}
+
+/// Lid action (merged from Lidkill): what closing the lid does while armed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct LidSettings {
+    /// One of `LID_ACTIONS`.
+    pub action: String,
+    /// Seconds the lid must stay shut before the action runs (0-60). Opening it cancels.
+    pub delay_s: u32,
+    /// One of `LID_WHEN`.
+    pub when: String,
+    /// Ignore lid closes while an external display is connected (clamshell use at a desk).
+    pub ignore_external: bool,
+    /// Notification when a countdown starts.
+    pub notify: bool,
+    /// Log what would happen instead of doing it.
+    pub dry_run: bool,
+    /// Arm when Barwatch starts (asks for the administrator password then).
+    pub arm_at_launch: bool,
+}
+
+impl Default for LidSettings {
+    fn default() -> Self {
+        Self {
+            action: "poweroff".into(),
+            delay_s: 1,
+            when: "any".into(),
+            ignore_external: false,
+            notify: false,
+            dry_run: false,
+            arm_at_launch: false,
+        }
+    }
+}
+
+impl LidSettings {
+    pub fn sanitize(&mut self) {
+        if !LID_ACTIONS.contains(&self.action.as_str()) {
+            self.action = "poweroff".into();
+        }
+        self.delay_s = self.delay_s.min(60);
+        if !LID_WHEN.contains(&self.when.as_str()) {
+            self.when = "any".into();
         }
     }
 }
@@ -205,6 +256,7 @@ pub struct Settings {
     /// One of `MATERIALS`; read when the dashboard opens.
     pub material: String,
     pub awake: AwakeSettings,
+    pub lid: LidSettings,
     /// Extra IANA time zones shown in the dashboard, e.g. `Europe/Berlin`.
     pub clocks: Vec<String>,
     pub alerts: AlertSettings,
@@ -236,6 +288,7 @@ impl Default for Settings {
             dock_icon: false,
             material: "solid".into(),
             awake: AwakeSettings::default(),
+            lid: LidSettings::default(),
             clocks: vec![],
             alerts: AlertSettings::default(),
             hide: HideSettings::default(),
@@ -294,6 +347,7 @@ impl Settings {
             self.bar_mode = "items".into();
         }
         self.awake.sanitize();
+        self.lid.sanitize();
         if !MATERIALS.contains(&self.material.as_str()) {
             self.material = "solid".into();
         }
@@ -389,8 +443,10 @@ mod tests {
         assert_eq!((a.default_minutes, a.end_action.as_str(), a.max_temp_c), (1440, "none", 50));
         assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
         let mut s = Settings { material: "neon".into(), ..Default::default() };
+        s.lid = LidSettings { action: "nuke".into(), delay_s: 600, when: "solar".into(), ..Default::default() };
         s.sanitize();
         assert_eq!(s.material, "solid");
+        assert_eq!((s.lid.action.as_str(), s.lid.delay_s, s.lid.when.as_str()), ("poweroff", 60, "any"));
     }
 
     #[test]

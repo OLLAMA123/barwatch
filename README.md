@@ -22,6 +22,7 @@ Barwatch merges three open-source menu bar apps into one lean native-feeling too
 | A calm menu bar that hides icons until you ask | [Dimble](https://github.com/fif7y/dimble) | **Hide**: per-app sections, hotkeys, hover reveal, chevron |
 | Network and DNS monitoring at a glance | [PingBar](https://github.com/jedisct1/pingbar) | **Ping**: latency, loss, jitter, DNS, captive portals |
 | System monitor in the menu bar | [Stats](https://github.com/exelban/Stats) | **Stats**: CPU, GPU, memory, disks, network, Wi-Fi, battery, sensors |
+| A configurable action when you close the lid | [Lidkill](https://github.com/samckaplan/lidkill) | **Lid action**: power off or restart on lid close, countdown, conditions |
 
 Every Stats module becomes its own menu bar item with a tiny live graph and a value, like Stats. Click one for the dashboard.
 
@@ -108,6 +109,15 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - Option to let the display sleep while the Mac stays awake; notifications when a session starts or ends; start a session at launch.
 - **Triggers**: stay awake while on the power adapter, while the battery is above a level, while the CPU is busy, while chosen apps run, or on chosen Wi-Fi networks. Stopping by hand pauses the trigger until its condition clears.
 - **End on low battery**, countdown, and session count / time since launch.
+
+### Lid action (from Lidkill)
+
+- Arm it from the menu bar (**Lid Action**), Settings › Lid action, the dashboard's Tools tab or `barwatch lid on` (`lid 60` for an hour, `lid off`, `lid skip`, `lid cancel`, `lid status`).
+- While armed, closing the lid powers the Mac off, restarts it, or does a hard shut down / hard restart (no app save prompts).
+- The lid must stay shut for the delay (0-60 s); opening it cancels. Cancel a countdown from the menu, or skip the next close.
+- Only on battery or only on the adapter, ignore while an external display is connected, notification, dry run, presets (Default, Safe, Desk, Guard, Battery), activity log.
+- Lid events come straight from IOKit (no polling), and the lid and conditions are checked again at the moment of action.
+- Arming asks for the administrator password once per Barwatch run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Barwatch quits or if it crashes. Not ported from Lidkill: the "Lid Page" website window, the no-flush `nuke` mode, and running a hook script as root.
 
 ### Newer extras
 

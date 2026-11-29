@@ -28,6 +28,11 @@ pub fn open(app: &AppHandle, kind: &'static str, anchor: Option<Rect>) {
     open_with(app, kind, anchor, false, None);
 }
 
+/// Opens the settings window on one section (`lid`, `awake`, ...).
+pub fn open_section(app: &AppHandle, section: &str) {
+    open_with(app, "settings", None, false, Some(section));
+}
+
 /// First launch: the settings window with a short welcome on top.
 pub fn welcome(app: &AppHandle) {
     open_with(app, "settings", None, true, None);

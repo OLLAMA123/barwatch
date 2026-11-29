@@ -73,6 +73,7 @@
     gear: '<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v2.5M12 18.7v2.5M2.8 12h2.5M18.7 12h2.5M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"/>',
     pause: '<path d="M9 6v12M15 6v12"/>',
     play: '<path d="M8 5.5v13l10.5-6.5z"/>',
+    laptop: '<rect x="4.5" y="5" width="15" height="10.5" rx="1.6"/><path d="M2.5 19h19"/>',
     power: '<path d="M12 3v8.5"/><path d="M6.6 6.9a8 8 0 1 0 10.8 0"/>',
     bell: '<path d="M6 16.5V11a6 6 0 1 1 12 0v5.5l1.6 2H4.4z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/>',
     eyeoff: '<path d="M3.5 3.5l17 17"/><path d="M10.7 5.1c.4-.1.8-.1 1.3-.1 5 0 8.4 3.9 9.5 7a14.5 14.5 0 0 1-2.6 3.8M6.2 6.9C4.4 8.3 3.2 10.2 2.5 12c1.1 3.1 4.5 7 9.5 7 1.4 0 2.7-.3 3.8-.8"/>',
@@ -493,9 +494,13 @@
     tools.awakeStop = btn("Stop", () => call("awake_set", { on: false }), "danger");
     aRow.append(tools.awakeStop);
     const aMin = el("input"), aCustom = el("div", "pill");
-    aMin.type = "number"; aMin.min = 1; aMin.max = 1440; aMin.placeholder = "Minutes";
+    aMin.type = "number"; aMin.min = 1; aMin.max = 1440; aMin.placeholder = "Minutes"; aMin.style.width = "96px";
     aCustom.append(aMin, btn("Start timer", () => { const m = Math.round(Number(aMin.value)); if (m >= 1 && m <= 1440) call("awake_start", { minutes: m }); }));
     awake.append(tools.awakeInfo, aRow, aCustom);
+
+    const lidC = card("Lid action", "laptop", "--bad", "--disk-b", "");
+    tools.lidC = lidC; tools.lidCv = lidC.cv; tools.lidInfo = el("div", "sub"); tools.lidRow = el("div", "pill"); tools.lidMsg = el("div", "msg err");
+    lidC.append(tools.lidInfo, tools.lidRow, tools.lidMsg); lidC.hidden = true;
 
     const timer = card("Timer", "clock", "--mem-a", "--mem-b"), tRow = el("div", "pill");
     tools.timerVal = timer.cv;
@@ -517,8 +522,25 @@
       }),
     );
     more.append(mRow, mMsg);
-    p.append(speed, tr, net, awake, power, timer, tools.hide, more);
+    p.append(speed, tr, net, awake, lidC, power, timer, tools.hide, more);
   }
+
+  // ------------------------------------------------------------ lid action (shared by the dashboard and settings)
+  function lidText(v) {
+    if (!v.supported) return "This Mac has no lid.";
+    if (v.pending_left != null) return `Lid closed: ${v.action} in ${v.pending_left} s. Open the lid to cancel.`;
+    if (!v.armed) return "Off. Closing the lid sleeps the Mac as usual.";
+    return `Armed${v.armed_left != null ? ` for ${dur(v.armed_left)} more` : ""}: closing the lid will ${v.action}.` + (v.skip_next ? " The next close is skipped." : "");
+  }
+  function lidButtons(v, act) {
+    if (!v.supported) return [];
+    const out = v.armed
+      ? [btn("Disarm", () => act("lid_disarm"), "danger"), btn(v.skip_next ? "Don't skip" : "Skip next close", () => act("lid_skip", { on: !v.skip_next }))]
+      : [btn("Arm", () => act("lid_arm", { minutes: 0 })), ...[[60, "1 h"], [240, "4 h"], [480, "8 h"]].map(([m, l]) => btn(l, () => act("lid_arm", { minutes: m })))];
+    if (v.pending_left != null) out.unshift(btn("Cancel countdown", () => act("lid_cancel"), "danger"));
+    return out;
+  }
+  const lidKey = (v) => [v.supported, v.armed, v.skip_next, v.pending_left != null].join();
 
   function render(d) {
     lastDash = d;
@@ -538,6 +560,16 @@
       set(tools.awakeCv, d.awake ? (d.awake_left != null ? dur(d.awake_left) + " left" : "On") : "Off");
       set(tools.awakeInfo, (d.awake ? (d.awake_trigger ? "Started by a trigger. " : d.awake_left != null ? "Stays awake until the time is up. " : "Stays awake until you stop it. ") : "Keeps the Mac from sleeping. Pick how long. ") + (n ? `${n} session${n > 1 ? "s" : ""}, ${dur(total)} awake since launch.` : ""));
     }
+    if (tools.lidInfo && d.lid) {
+      const v = d.lid;
+      tools.lidC.hidden = !v.supported;
+      set(tools.lidCv, v.pending_left != null ? v.pending_left + " s" : v.armed ? (v.armed_left != null ? dur(v.armed_left) + " left" : "Armed") : "Off");
+      set(tools.lidInfo, lidText(v));
+      if (tools.lidRow.dataset.k !== lidKey(v)) {
+        tools.lidRow.dataset.k = lidKey(v);
+        tools.lidRow.replaceChildren(...lidButtons(v, async (cmd, args) => { const r = await call(cmd, args); tools.lidMsg.textContent = ok(r) ? "" : errText(r); }));
+      }
+    }
     if (tools.timerVal) set(tools.timerVal, d.timer ? mmss(d.timer[0]) : "");
     if (tools.hideInfo) set(tools.hideInfo, d.hide === "hidden" ? "Icons are hidden." : d.hide === "revealed" ? "Hidden icons are revealed." : "All icons are shown.");
     if (tab === "ov") updateOverview(d);
@@ -555,6 +587,7 @@
     ["ping", "Ping & DNS", "activity", "--ping-a", "--ping-b", "Hosts, packet loss measurement, DNS monitoring and captive portals."],
     ["alerts", "Alerts", "bell", "--bad", "--disk-b", "Notifications when something needs your attention. Off by default."],
     ["awake", "Keep awake", "power", "--disk-a", "--disk-b", "Timed sessions, triggers and limits, like Amphetamine."],
+    ["lid", "Lid action", "laptop", "--bad", "--disk-b", "Power off or restart when you close the lid, like Lidkill. Armed by hand, for a while or until you stop it."],
     ["hide", "Hide icons", "eyeoff", "--gpu-a", "--gpu-b", "Tuck menu bar icons away until you ask for them."],
     ["backup", "Backup", "archive", "--net-a", "--net-b", "Export, import or reset every setting."],
     ["about", "About", "info", "--mem-a", "--mem-b", "Version, updates and how to script Barwatch."],
@@ -719,6 +752,46 @@
     ];
   }
 
+  const LID_ACTIONS = [["poweroff", "Power off"], ["reboot", "Restart"], ["hard", "Hard shut down"], ["hard-restart", "Hard restart"]];
+  const LID_PRESETS = [
+    ["Default", "Power off after 1 s, always", { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false }],
+    ["Safe", "Power off after 5 s, with a notification", { action: "poweroff", delay_s: 5, when: "any", ignore_external: false, notify: true }],
+    ["Desk", "Power off after 3 s, ignored with an external display", { action: "poweroff", delay_s: 3, when: "any", ignore_external: true }],
+    ["Guard", "Hard shut down at once, silently", { action: "hard", delay_s: 0, when: "any", ignore_external: false, notify: false }],
+    ["Battery", "Power off after 3 s, only on battery", { action: "poweroff", delay_s: 3, when: "battery", ignore_external: false }],
+  ];
+  function lidGroups() {
+    const L = S.lid, info = el("div", "msg"), ctl = el("div", "pill"), log = el("div", "list"), box = el("div");
+    let key = "";
+    const draw = (v) => {
+      if (!ok(v)) { info.className = "msg err"; info.textContent = errText(v); return; }
+      info.className = "msg"; info.textContent = lidText(v);
+      if (key !== lidKey(v)) { key = lidKey(v); ctl.replaceChildren(...lidButtons(v, act)); }
+      log.replaceChildren(...v.log.map((l) => { const i = l.indexOf("  "); return liRow(l.slice(i + 2), l.slice(0, i)); }));
+    };
+    const act = async (cmd, args) => draw(await call(cmd, args));
+    const poll = async () => { if (!info.isConnected) return clearInterval(timer); draw(await call("lid_status")); };
+    const timer = setInterval(poll, 1000); call("lid_status").then(draw);
+    const controls = () => [
+      group("Action",
+        row("When the lid closes", "Hard modes skip apps' save prompts: unsaved work is lost", select(LID_ACTIONS, () => L.action, (v) => (L.action = v))),
+        row("Delay", "The lid must stay shut this long. Opening it cancels", number(() => L.delay_s, (v) => (L.delay_s = v), 0, 60, "s")),
+        row("Notify when the countdown starts", null, toggle(() => L.notify, (v) => (L.notify = v))),
+        row("Dry run", "Log what would happen instead of doing it. Use it to test", toggle(() => L.dry_run, (v) => (L.dry_run = v)))),
+      group("Only when",
+        row("Power source", null, select([["any", "Always"], ["battery", "On battery only"], ["ac", "On the power adapter only"]], () => L.when, (v) => (L.when = v))),
+        row("Ignore with an external display", "Closing the lid at a desk then keeps the Mac running", toggle(() => L.ignore_external, (v) => (L.ignore_external = v))),
+        row("Arm when Barwatch starts", "Asks for your password at launch", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
+      group("Presets", ...LID_PRESETS.map(([name, sub, p]) => row(name, sub, btn("Use", () => { Object.assign(L, p); save(); box.replaceChildren(...controls()); })))),
+    ];
+    box.append(...controls());
+    return [
+      group("Status", info, ctl, note("Arming asks for your administrator password once per Barwatch run and switches sleep off, so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Barwatch.")),
+      box,
+      group("Activity", log, note("Shortcuts: menu bar › Lid Action · Terminal: barwatch lid on | lid 60 | lid off | lid skip")),
+    ];
+  }
+
   function backupGroups() {
     const ta = el("textarea"), msg = el("div", "msg"), bar2 = el("div", "pill"), wrap = el("div", "set col");
     ta.rows = 7; ta.placeholder = "Paste exported settings here to import them";
@@ -771,7 +844,7 @@
     return out;
   }
 
-  const BUILDERS = { general: generalGroups, menubar: menuBarGroups, ping: pingGroups, alerts: alertsGroups, awake: awakeGroups, hide: hideGroups, backup: backupGroups, about: aboutGroups };
+  const BUILDERS = { general: generalGroups, menubar: menuBarGroups, ping: pingGroups, alerts: alertsGroups, awake: awakeGroups, lid: lidGroups, hide: hideGroups, backup: backupGroups, about: aboutGroups };
 
   async function buildSettings() {
     document.body.classList.add("solid", "settings-body");
@@ -795,7 +868,7 @@
       const n = tpl(`<button class="nav" data-id="${id}">${badge(ico, a, b)}<span></span></button>`); $("span", n).textContent = title; n.addEventListener("click", () => show(id)); r.nav.append(n);
     });
     root.replaceChildren(shell, Object.assign(el("div", "saved"), { id: "saved" }));
-    let start = "general"; try { start = window.__WELCOME ? "general" : sessionStorage.getItem("bw-section") || "general"; } catch (_) { /* ignore */ }
+    let start = "general"; try { start = window.__WELCOME ? "general" : window.__FOCUS || sessionStorage.getItem("bw-section") || "general"; } catch (_) { /* ignore */ }
     show(SECTIONS.some((s) => s[0] === start) ? start : "general");
   }
 

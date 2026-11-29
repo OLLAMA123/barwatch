@@ -258,15 +258,52 @@ pub fn keep_awake(display: bool, secs: Option<u64>) -> std::io::Result<Child> {
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
-/// Closed-lid mode: `pmset disablesleep 1` until the keep-awake process `pid` exits. A root
-/// watcher restores sleep when it does, so quitting, a crash or the end of a timed session can
-/// never leave sleep switched off. Asks for the administrator password.
-pub fn lid_hold(pid: u32) -> Result<(), String> {
-    // The second `disablesleep 1` wins a race with the watcher of a session this one replaced.
+// ---------------------------------------------------------------- root power helper
+
+/// Pipe the root power helper reads commands from: in this user's private temp folder,
+/// owned by this user, mode 0600.
+pub fn helper_fifo() -> std::path::PathBuf {
+    std::env::temp_dir().join("barwatch-power.fifo")
+}
+
+/// Sends one command to the running helper; `false` when no helper is listening.
+pub fn helper_send(cmd: &str) -> bool {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    // Non-blocking: opening a pipe nobody reads fails at once instead of hanging.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(helper_fifo())
+        .and_then(|mut f| f.write_all(format!("{cmd}\n").as_bytes()))
+        .is_ok()
+}
+
+/// The helper: switches sleep off and on and runs the lid actions, all allow-listed. Whatever
+/// happens, it restores normal sleep and exits once Barwatch (`$2`) is gone. `read`, `kill`
+/// and `case` are shell builtins, so an idle helper wakes every 2 s without spawning anything.
+const HELPER: &str = "exec 3<>\"$1\"; while kill -0 \"$2\" 2>/dev/null; do if read -t 2 -u 3 c; then case $c in \
+    nosleep) /usr/bin/pmset -a disablesleep 1;; sleep) /usr/bin/pmset -a disablesleep 0;; \
+    poweroff) /usr/bin/pmset -a disablesleep 0; /sbin/shutdown -h now;; \
+    reboot) /usr/bin/pmset -a disablesleep 0; /sbin/shutdown -r now;; \
+    hard) /usr/bin/pmset -a disablesleep 0; /bin/sync; /sbin/halt -q;; \
+    hard-restart) /usr/bin/pmset -a disablesleep 0; /bin/sync; /sbin/reboot -q;; \
+    quit) break;; esac; fi; done; /usr/bin/pmset -a disablesleep 0; /bin/rm -f \"$1\"";
+
+/// Starts the root power helper through macOS's administrator dialog. One password per
+/// Barwatch run covers keep-awake with the lid closed and arming the lid action.
+pub fn helper_start(pid: u32) -> Result<(), String> {
+    let path = helper_fifo();
+    let f = path
+        .to_str()
+        .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+        .ok_or("unsupported temporary folder path")?;
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
     crate::dns::admin(&format!(
-        "/usr/bin/pmset -a disablesleep 1; /usr/bin/nohup /bin/sh -c '/bin/sleep 3; /usr/bin/pmset -a disablesleep 1; \
-         while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 2; done; /usr/bin/pmset -a disablesleep 0' >/dev/null 2>&1 &"
+        "/bin/rm -f {f}; /usr/bin/mkfifo -m 600 {f} && /usr/sbin/chown {uid} {f} || exit 1; \
+         /usr/bin/nohup /bin/bash -c '{HELPER}' barwatch-power {f} {pid} </dev/null >/dev/null 2>&1 &"
     ))
+    .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })
 }
 
 /// Sleeps the display (`display`) or the Mac (`sleep`); anything else does nothing.
@@ -295,6 +332,59 @@ pub fn process_running(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the helper script unprivileged (its `pmset` calls just fail) and only ever sends
+    /// `ping` and `quit`: it must end on `quit`, remove its pipe, and end when its owner dies.
+    #[test]
+    fn power_helper_obeys_quit_and_its_owner() {
+        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+        let dir = std::env::temp_dir().join(format!("bw-helper-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("p.fifo");
+        let start = |owner: u32| {
+            assert!(Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap().success());
+            Command::new("/bin/bash")
+                .args(["-c", HELPER, "test"])
+                .arg(&fifo)
+                .arg(owner.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let ends_within = |c: &mut Child, secs: u64| {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                if c.try_wait().unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = c.kill();
+            false
+        };
+        let send = |path: &Path, cmd: &str| {
+            for _ in 0..50 {
+                if let Ok(mut f) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
+                    return f.write_all(cmd.as_bytes()).is_ok();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+
+        let mut h = start(std::process::id());
+        assert!(send(&fifo, "ping\nbogus\nquit\n"));
+        assert!(ends_within(&mut h, 5), "helper ignored quit");
+        assert!(!fifo.exists(), "helper left its pipe behind");
+
+        let mut owner = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let mut h = start(owner.id());
+        owner.wait().unwrap();
+        assert!(ends_within(&mut h, 6), "helper outlived its owner");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn traceroute_lines() {
