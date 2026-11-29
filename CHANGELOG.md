@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Keep-awake timer**: type any length (1-1440 minutes) in the dashboard's Keep awake card, and the menu shows the time left ("Keep Mac awake · 25 min left").
+- **Numbers only**: Settings › Menu bar › Numbers only hides every graph, capsule and ring and shows just the values (for example `RAM 33%`).
 - **Keep awake with the lid closed**: new option (Settings › Keep awake, and the menu) keeps a session you start running with the lid shut. It asks for the administrator password once per session; a watcher restores normal sleep as soon as the session ends, times out, or Barwatch quits or crashes.
 - **New settings**: default session length for the menu switch / `barwatch awake` / launch option; sleep the display or the Mac when a timed session ends; keep awake while the countdown timer runs; end a session when the CPU gets too hot; slower menu bar updates on battery.
 - **Performance**: settings are shared behind an `Arc` instead of deep-cloned twice per tick; the ping view is no longer cloned per tick; the sensor list is kept and refreshed instead of re-enumerated every tick, and freed (with the GPU list) when nothing shows it; the running-app trigger runs `pgrep` at most every 10 s instead of every tick; `open` and `pmset` children are reaped instead of left as zombies.

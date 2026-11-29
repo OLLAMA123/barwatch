@@ -52,6 +52,8 @@ struct MenuParts {
     pause: CheckMenuItem<Wry>,
     hide: Option<CheckMenuItem<Wry>>,
     awake: CheckMenuItem<Wry>,
+    /// Last label of `awake`, so the countdown only touches the menu when it changes.
+    awake_text: Mutex<String>,
     lid: CheckMenuItem<Wry>,
 }
 
@@ -229,6 +231,17 @@ fn awake_left(st: &AppState) -> Option<u64> {
 fn sync_awake_menu(st: &AppState) {
     if let Some(m) = st.menu.get() {
         let _ = m.awake.set_checked(awake_on(st));
+    }
+}
+
+/// "Keep Mac awake · 25 min left" while a timed session runs.
+fn sync_awake_text(st: &AppState) {
+    let Some(m) = st.menu.get() else { return };
+    let text = awake_left(st).map_or_else(|| "Keep Mac awake".to_string(), |s| format!("Keep Mac awake · {} left", span(s)));
+    let mut last = lock(&m.awake_text);
+    if *last != text {
+        let _ = m.awake.set_text(&text);
+        *last = text;
     }
 }
 
@@ -461,6 +474,7 @@ fn spawn_sampler(app: AppHandle) {
                     on_battery = snap.battery.as_ref().is_some_and(|b| !b.plugged);
                     let view = lock(&st.ping).view();
                     awake_tick(&a, &st, &cfg, &snap, timer.is_some());
+                    sync_awake_text(&st);
 
                     let now = history::unix_now();
                     let event = {
@@ -560,7 +574,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     }
     items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &lid, &timer, &pause, &s3, &quit]);
     let menu = Menu::with_items(app, &items)?;
-    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake, lid })
+    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake, awake_text: Mutex::default(), lid })
 }
 
 fn toggle_pause(app: &AppHandle) -> bool {
@@ -814,6 +828,7 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
         || old.hide.enabled != new.hide.enabled
         || old.hide.chevron != new.hide.chevron
         || old.widgets != new.widgets
+        || old.bar_text_only != new.bar_text_only
     {
         rebuild_bar(app);
     }
