@@ -10,6 +10,8 @@ pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
 /// Dashboard backdrop: opaque (small), classic blur or real Liquid Glass (macOS 26+); the two translucent ones need a transparent page, which costs GPU memory.
 pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
+/// What happens when a timed keep-awake session runs out.
+pub const END_ACTIONS: [&str; 3] = ["none", "display", "sleep"];
 
 /// Keep-awake sessions: options, limits and triggers (a session runs while any trigger is true).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -33,6 +35,18 @@ pub struct AwakeSettings {
     pub battery_above: u32,
     /// Trigger: while the CPU is at or above this percent; 0 = off.
     pub cpu_above: u32,
+    /// Keep running with the lid closed (`pmset disablesleep`), for sessions you start yourself.
+    /// Asks for the administrator password once per session.
+    pub lid: bool,
+    /// Length of a session started from the menu toggle, `barwatch awake` or at launch, in
+    /// minutes; 0 = until stopped.
+    pub default_minutes: u32,
+    /// One of `END_ACTIONS`: sleep the display or the Mac when a timed session runs out.
+    pub end_action: String,
+    /// Trigger: while the countdown timer runs.
+    pub timer: bool,
+    /// End the session when the CPU reaches this temperature in °C; 0 = never.
+    pub max_temp_c: u32,
 }
 
 impl Default for AwakeSettings {
@@ -47,6 +61,11 @@ impl Default for AwakeSettings {
             wifi: vec![],
             battery_above: 0,
             cpu_above: 0,
+            lid: false,
+            default_minutes: 0,
+            end_action: "none".into(),
+            timer: false,
+            max_temp_c: 0,
         }
     }
 }
@@ -56,6 +75,11 @@ impl AwakeSettings {
         self.low_battery = self.low_battery.min(90);
         self.battery_above = self.battery_above.min(100);
         self.cpu_above = self.cpu_above.min(100);
+        self.default_minutes = self.default_minutes.min(1440);
+        if !END_ACTIONS.contains(&self.end_action.as_str()) {
+            self.end_action = "none".into();
+        }
+        self.max_temp_c = if self.max_temp_c == 0 { 0 } else { self.max_temp_c.clamp(50, 110) };
         for list in [&mut self.apps, &mut self.wifi] {
             for s in list.iter_mut() {
                 *s = s.trim().chars().take(60).collect();
@@ -155,6 +179,8 @@ pub struct Settings {
     pub bar_mode: String,
     pub bar_labels: bool,
     pub bar_interval_s: u32,
+    /// Slower menu bar updates while on battery, in seconds; 0 = same as `bar_interval_s`.
+    pub battery_interval_s: u32,
     /// Per-module widget style (see `STYLES`); missing = `auto`.
     pub widgets: BTreeMap<String, String>,
     pub ping_hosts: Vec<String>,
@@ -190,6 +216,7 @@ impl Default for Settings {
             bar_mode: "items".into(),
             bar_labels: true,
             bar_interval_s: 2,
+            battery_interval_s: 0,
             widgets: BTreeMap::new(),
             ping_hosts: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             ping_interval_s: 2,
@@ -269,6 +296,7 @@ impl Settings {
         }
         self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
         self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
+        self.battery_interval_s = self.battery_interval_s.min(120);
         self.ping_interval_s = self.ping_interval_s.clamp(1, 60);
         self.ping_warn_ms = self.ping_warn_ms.clamp(10, 5000);
         self.loss_window = self.loss_window.clamp(10, 500);
@@ -348,10 +376,14 @@ mod tests {
             low_battery: 500,
             cpu_above: 250,
             apps: vec![" Xcode ".into(), "xcode ".into(), "".into(), "Xcode".into()],
+            default_minutes: 99_999,
+            end_action: "explode".into(),
+            max_temp_c: 20,
             ..Default::default()
         };
         a.sanitize();
         assert_eq!((a.low_battery, a.cpu_above), (90, 100));
+        assert_eq!((a.default_minutes, a.end_action.as_str(), a.max_temp_c), (1440, "none", 50));
         assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
         let mut s = Settings { material: "neon".into(), ..Default::default() };
         s.sanitize();
