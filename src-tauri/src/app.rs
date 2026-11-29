@@ -416,12 +416,38 @@ fn lid_blocked(cfg: &LidSettings) -> Option<String> {
     None
 }
 
-fn lid_fire(st: &AppState, cfg: &LidSettings) {
+/// Runs the action: first the optional hook (as you, time-limited, on its own thread so the
+/// lid thread and the async workers never wait for it), then the power command either way.
+fn lid_fire(app: &AppHandle, cfg: &LidSettings) {
+    let st = app.state::<AppState>();
     let name = lid_action_name(&cfg.action);
+    let hook = cfg.hook_enabled && !cfg.hook.is_empty();
     if cfg.dry_run {
-        lid_log(st, format!("dry run: would {name} now"));
+        let also = if hook { " (the hook is not run in a dry run)" } else { "" };
+        lid_log(&st, format!("dry run: would {name} now{also}"));
         alerts::notify("Lid action (dry run)", &format!("Would {name} now. Turn off dry run to do it for real."));
-    } else if tools::helper_send(&cfg.action) {
+    } else if hook {
+        let (a, cfg) = (app.clone(), cfg.clone());
+        thread::spawn(move || {
+            let st = a.state::<AppState>();
+            lid_log(&st, format!("running hook {}", cfg.hook));
+            lid_log(
+                &st,
+                match tools::run_hook(&cfg.hook, &cfg.action, cfg.hook_timeout_s, false) {
+                    Ok(msg) => format!("hook {msg}"),
+                    Err(e) => format!("hook {e}; going ahead"),
+                },
+            );
+            lid_power(&st, &cfg);
+        });
+    } else {
+        lid_power(&st, cfg);
+    }
+}
+
+fn lid_power(st: &AppState, cfg: &LidSettings) {
+    let name = lid_action_name(&cfg.action);
+    if tools::helper_send(&cfg.action) {
         lid_log(st, format!("{name} now"));
     } else {
         lid_log(st, format!("could not {name}: the power helper is not running"));
@@ -458,7 +484,7 @@ fn lid_event(app: &AppHandle, closed: bool) {
         return;
     }
     if cfg.delay_s == 0 {
-        lid_fire(&st, &cfg);
+        lid_fire(app, &cfg);
         return;
     }
     let delay = Duration::from_secs(cfg.delay_s.into());
@@ -493,7 +519,7 @@ fn lid_event(app: &AppHandle, closed: bool) {
         } else if let Some(why) = lid_blocked(&cfg) {
             lid_log(&st, format!("cancelled, {why}"));
         } else {
-            lid_fire(&st, &cfg);
+            lid_fire(&a, &cfg);
         }
     });
 }
@@ -1536,6 +1562,15 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         "lid_cancel" => {
             lid_cancel(app);
             to_json(lid_view(&st))
+        }
+        // Trial run from the settings: the real script, no power action, BARWATCH_LID_TEST=1.
+        "lid_hook_test" => {
+            let path = str_arg(&args, "path")?.to_string();
+            let secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(5).clamp(1, 30) as u32;
+            let action = lock(&st.cfg).lid.action.clone();
+            let msg = blocking(move || tools::run_hook(&path, &action, secs, true)).await??;
+            lid_log(&st, format!("hook test {msg}"));
+            to_json(format!("The script {msg}."))
         }
         "awake_set" => {
             awake_set(app, bool_arg(&args, "on")?);

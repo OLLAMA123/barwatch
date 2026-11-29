@@ -117,7 +117,7 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - The lid must stay shut for the delay (0-60 s); opening it cancels. Cancel a countdown from the menu, or skip the next close.
 - Only on battery or only on the adapter, ignore while an external display is connected, notification, dry run, presets (Default, Safe, Desk, Guard, Battery), activity log.
 - Lid events come straight from IOKit (no polling), and the lid and conditions are checked again at the moment of action.
-- Arming asks for the administrator password once per Barwatch run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Barwatch quits or if it crashes. Not ported from Lidkill: the "Lid Page" website window, the no-flush `nuke` mode, and running a hook script as root.
+- Arming asks for the administrator password once per Barwatch run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Barwatch quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run. Not ported from Lidkill: the "Lid Page" website window and the no-flush `nuke` mode.
 
 ### Newer extras
 

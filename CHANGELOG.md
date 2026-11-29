@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
+- **Lid hook script** (off by default): Settings › Lid action › Hook script runs a script of yours right before the lid action, as you (never as administrator), with no shell or arguments, a 1-30 s limit that stops its whole process group, and checks before every run that it belongs to you and nobody else can change it or swap it. "Run script now" tries it without powering anything off.
 - **Lid action (merged from Lidkill)**: arm Barwatch to power off, restart, hard shut down or hard restart when you close the lid. Delay countdown (0-60 s, opening the lid cancels), only on battery / only on the adapter, ignore while an external display is connected, notification, dry run, skip the next close, cancel a pending action, arm for 1/4/8 h or any time from the command line, arm at launch, five presets (Default, Safe, Desk, Guard, Battery) and an activity log. Event driven through IOKit (no polling); conditions and the lid are checked again at the moment of action. Menu bar › Lid Action, Settings › Lid action, the dashboard's Tools tab and `barwatch lid on|off|<minutes>|skip|cancel|status`.
 - **One root power helper** now backs both the lid action and keep-awake with the lid closed: one administrator password per Barwatch run (was one per session), disarming needs none, and normal sleep comes back when nothing needs it, when Barwatch quits or if it crashes.
 - **Keep-awake timer**: type any length (1-1440 minutes) in the dashboard's Keep awake card, and the menu shows the time left ("Keep Mac awake · 25 min left").

@@ -114,6 +114,12 @@ pub struct LidSettings {
     pub dry_run: bool,
     /// Arm when Barwatch starts (asks for the administrator password then).
     pub arm_at_launch: bool,
+    /// Run `hook` right before the action. Off by default; the path alone does nothing.
+    pub hook_enabled: bool,
+    /// Absolute path of a script of yours, run as you (never as root).
+    pub hook: String,
+    /// Seconds the hook may run before it is stopped (1-30).
+    pub hook_timeout_s: u32,
 }
 
 impl Default for LidSettings {
@@ -126,6 +132,9 @@ impl Default for LidSettings {
             notify: false,
             dry_run: false,
             arm_at_launch: false,
+            hook_enabled: false,
+            hook: String::new(),
+            hook_timeout_s: 5,
         }
     }
 }
@@ -139,6 +148,8 @@ impl LidSettings {
         if !LID_WHEN.contains(&self.when.as_str()) {
             self.when = "any".into();
         }
+        self.hook = self.hook.trim().chars().take(1024).collect();
+        self.hook_timeout_s = self.hook_timeout_s.clamp(1, 30);
     }
 }
 
@@ -443,8 +454,10 @@ mod tests {
         assert_eq!((a.default_minutes, a.end_action.as_str(), a.max_temp_c), (1440, "none", 50));
         assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
         let mut s = Settings { material: "neon".into(), ..Default::default() };
-        s.lid = LidSettings { action: "nuke".into(), delay_s: 600, when: "solar".into(), ..Default::default() };
+        s.lid = LidSettings { action: "nuke".into(), delay_s: 600, when: "solar".into(), hook_timeout_s: 0, ..Default::default() };
+        assert!(!s.lid.hook_enabled, "hooks are off by default");
         s.sanitize();
+        assert_eq!(s.lid.hook_timeout_s, 1);
         assert_eq!(s.material, "solid");
         assert_eq!((s.lid.action.as_str(), s.lid.delay_s, s.lid.when.as_str()), ("poweroff", 60, "any"));
     }

@@ -754,7 +754,7 @@
 
   const LID_ACTIONS = [["poweroff", "Power off"], ["reboot", "Restart"], ["hard", "Hard shut down"], ["hard-restart", "Hard restart"]];
   const LID_PRESETS = [
-    ["Default", "Power off after 1 s, always", { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false }],
+    ["Default", "Power off after 1 s, always. Also turns the hook off", { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false, hook_enabled: false }],
     ["Safe", "Power off after 5 s, with a notification", { action: "poweroff", delay_s: 5, when: "any", ignore_external: false, notify: true }],
     ["Desk", "Power off after 3 s, ignored with an external display", { action: "poweroff", delay_s: 3, when: "any", ignore_external: true }],
     ["Guard", "Hard shut down at once, silently", { action: "hard", delay_s: 0, when: "any", ignore_external: false, notify: false }],
@@ -782,6 +782,19 @@
         row("Power source", null, select([["any", "Always"], ["battery", "On battery only"], ["ac", "On the power adapter only"]], () => L.when, (v) => (L.when = v))),
         row("Ignore with an external display", "Closing the lid at a desk then keeps the Mac running", toggle(() => L.ignore_external, (v) => (L.ignore_external = v))),
         row("Arm when Barwatch starts", "Asks for your password at launch", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
+      group("Hook script (advanced)",
+        note("Runs a script of yours right before the action, for example to save work or send a message. It runs as you, never as administrator, with no arguments; it gets BARWATCH_LID_ACTION (and LIDKILL_MODE) and is stopped at the time limit. The action follows either way. It must belong to you and other users must not be able to change it. Not run in a dry run. Off unless you switch it on."),
+        row("Run a script before the action", null, toggle(() => L.hook_enabled, (v) => (L.hook_enabled = v))),
+        row("Script", "Full path to an executable file", text(() => L.hook || "", (v) => (L.hook = v.trim()), "/Users/you/bin/before-lid.sh")),
+        row("Time limit", "1-30 s", number(() => L.hook_timeout_s, (v) => (L.hook_timeout_s = v), 1, 30, "s")),
+        (() => {
+          const m = el("div", "msg");
+          return row("Try it", "Runs the script now with BARWATCH_LID_TEST=1. Nothing powers off", el("div", "", btn("Run script now", async (b) => {
+            b.disabled = true; m.className = "msg"; m.textContent = "Running…";
+            const r = await call("lid_hook_test", { path: L.hook || "", timeout: L.hook_timeout_s }); b.disabled = false;
+            m.className = ok(r) ? "msg" : "msg err"; m.textContent = ok(r) ? r : errText(r);
+          }), m));
+        })()),
       group("Presets", ...LID_PRESETS.map(([name, sub, p]) => row(name, sub, btn("Use", () => { Object.assign(L, p); save(); box.replaceChildren(...controls()); })))),
     ];
     box.append(...controls());
