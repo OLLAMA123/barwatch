@@ -178,6 +178,8 @@ pub struct Settings {
     /// `items`: one status item per module (like Stats). `single`: one combined item.
     pub bar_mode: String,
     pub bar_labels: bool,
+    /// Numbers only: no graph, capsule or ring next to any module.
+    pub bar_text_only: bool,
     pub bar_interval_s: u32,
     /// Slower menu bar updates while on battery, in seconds; 0 = same as `bar_interval_s`.
     pub battery_interval_s: u32,
@@ -215,6 +217,7 @@ impl Default for Settings {
             bar: vec!["cpu".into(), "mem".into(), "ping".into()],
             bar_mode: "items".into(),
             bar_labels: true,
+            bar_text_only: false,
             bar_interval_s: 2,
             battery_interval_s: 0,
             widgets: BTreeMap::new(),

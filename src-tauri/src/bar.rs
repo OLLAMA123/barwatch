@@ -99,6 +99,9 @@ fn default_style(module: &str) -> &'static str {
 }
 
 pub fn style_of<'a>(cfg: &'a Settings, module: &str) -> &'a str {
+    if cfg.bar_text_only {
+        return "text";
+    }
     cfg.widgets.get(module).map_or_else(|| default_style(module), String::as_str)
 }
 
@@ -467,6 +470,8 @@ mod tests {
         cfg.widgets.insert("disk".into(), "bars".into());
         assert!(matches!(face("disk", &cfg, &snap(), &view(None), &ctx).parts[1], Part::Capsule(_)));
         assert_eq!(style_of(&cfg, "batt"), "gauge");
+        cfg.bar_text_only = true;
+        assert_eq!(face("mem", &cfg, &snap(), &view(None), &ctx).parts.len(), 1);
     }
 
     #[test]

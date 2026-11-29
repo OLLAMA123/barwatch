@@ -492,7 +492,10 @@
     [[15, "15 min"], [30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [480, "8 h"], [0, "No limit"]].forEach(([m, l]) => aRow.append(btn(l, () => call("awake_start", { minutes: m }))));
     tools.awakeStop = btn("Stop", () => call("awake_set", { on: false }), "danger");
     aRow.append(tools.awakeStop);
-    awake.append(tools.awakeInfo, aRow);
+    const aMin = el("input"), aCustom = el("div", "pill");
+    aMin.type = "number"; aMin.min = 1; aMin.max = 1440; aMin.placeholder = "Minutes";
+    aCustom.append(aMin, btn("Start timer", () => { const m = Math.round(Number(aMin.value)); if (m >= 1 && m <= 1440) call("awake_start", { minutes: m }); }));
+    awake.append(tools.awakeInfo, aRow, aCustom);
 
     const timer = card("Timer", "clock", "--mem-a", "--mem-b"), tRow = el("div", "pill");
     tools.timerVal = timer.cv;
@@ -606,6 +609,7 @@
       group("Layout",
         row("Style", "One item per module like Stats, or everything in one item", sel),
         row("Show labels", "A small CPU / RAM label above each value", toggle(() => S.bar_labels, (v) => (S.bar_labels = v))),
+        row("Numbers only", "Hide the graphs, capsules and rings next to the values", toggle(() => S.bar_text_only, (v) => (S.bar_text_only = v))),
         row("Update every", "Longer intervals use less energy", select(SPEEDS, () => S.bar_interval_s, (v) => (S.bar_interval_s = v))),
         row("On battery, update every", "Saves battery while unplugged", select([[0, "Same as above"], [10, "10 s"], [30, "30 s"], [60, "1 min"]], () => S.battery_interval_s || 0, (v) => (S.battery_interval_s = v)))),
       group("Modules", modsRow),
