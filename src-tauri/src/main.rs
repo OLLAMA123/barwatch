@@ -16,6 +16,8 @@ mod history;
 #[cfg(target_os = "macos")]
 mod iokit;
 #[cfg(target_os = "macos")]
+mod lid;
+#[cfg(target_os = "macos")]
 mod mach;
 mod mouse;
 mod ping;
@@ -45,13 +47,15 @@ Usage: barwatch [COMMAND]
   pause | resume      stop or restart monitoring
   awake [on|off|min]  keep the Mac awake, for <min> minutes or until stopped
   timer <minutes>     start a timer; `timer stop` cancels it
+  lid [on|off|min]    arm the lid action (power off on lid close), for <min> minutes,
+                      or: lid skip | lid cancel | lid status
   status              print the current state as JSON
   quit                quit the menu bar app
 
 Also: barwatch://toggle, barwatch://reveal-all, barwatch://timer?minutes=25 ...
 ";
 
-const COMMANDS: [&str; 17] = [
+const COMMANDS: [&str; 18] = [
     "toggle",
     "hide",
     "reveal",
@@ -65,6 +69,7 @@ const COMMANDS: [&str; 17] = [
     "resume",
     "awake",
     "timer",
+    "lid",
     "status",
     "quit",
     "help",
@@ -78,6 +83,7 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
         action => {
             let arg = match (action, arg) {
                 ("awake", None) => "toggle",
+                ("lid", None) => "status",
                 (_, a) => a.unwrap_or(""),
             };
             match rpc::call_blocking("cli", serde_json::json!({ "action": action, "arg": arg })) {

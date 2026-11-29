@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Lid action (merged from Lidkill)**: arm Barwatch to power off, restart, hard shut down or hard restart when you close the lid. Delay countdown (0-60 s, opening the lid cancels), only on battery / only on the adapter, ignore while an external display is connected, notification, dry run, skip the next close, cancel a pending action, arm for 1/4/8 h or any time from the command line, arm at launch, five presets (Default, Safe, Desk, Guard, Battery) and an activity log. Event driven through IOKit (no polling); conditions and the lid are checked again at the moment of action. Menu bar › Lid Action, Settings › Lid action, the dashboard's Tools tab and `barwatch lid on|off|<minutes>|skip|cancel|status`.
+- **One root power helper** now backs both the lid action and keep-awake with the lid closed: one administrator password per Barwatch run (was one per session), disarming needs none, and normal sleep comes back when nothing needs it, when Barwatch quits or if it crashes.
 - **Keep-awake timer**: type any length (1-1440 minutes) in the dashboard's Keep awake card, and the menu shows the time left ("Keep Mac awake · 25 min left").
 - **Numbers only**: Settings › Menu bar › Numbers only hides every graph, capsule and ring and shows just the values (for example `RAM 33%`).
 - **Keep awake with the lid closed**: new option (Settings › Keep awake, and the menu) keeps a session you start running with the lid shut. It asks for the administrator password once per session; a watcher restores normal sleep as soon as the session ends, times out, or Barwatch quits or crashes.

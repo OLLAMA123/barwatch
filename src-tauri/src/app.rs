@@ -6,19 +6,20 @@
 //! see `ui`), so it stays at roughly 20 MB no matter how often the dashboard was opened.
 
 use crate::{
-    alerts, bar, dns, fmt, hide, history, mouse, ping,
+    alerts, bar, dns, fmt, hide, history, iokit, lid, mouse, ping,
     ping::lock,
     rpc,
-    settings::{HideSettings, Settings},
+    settings::{HideSettings, LidSettings, Settings},
     stats, tools, ui,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     process::Child,
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -54,7 +55,13 @@ struct MenuParts {
     awake: CheckMenuItem<Wry>,
     /// Last label of `awake`, so the countdown only touches the menu when it changes.
     awake_text: Mutex<String>,
-    lid: CheckMenuItem<Wry>,
+    awake_lid: CheckMenuItem<Wry>,
+    lid_menu: Submenu<Wry>,
+    lid_armed: CheckMenuItem<Wry>,
+    lid_skip: CheckMenuItem<Wry>,
+    lid_cancel: MenuItem<Wry>,
+    /// Last (title, armed, skip, pending) shown, so ticks only touch the menu on a change.
+    lid_shown: Mutex<(String, bool, bool, bool)>,
 }
 
 pub struct AppState {
@@ -81,6 +88,10 @@ pub struct AppState {
     timer: Mutex<Option<(Instant, u64)>>,
     awake: Mutex<Option<Child>>,
     awake_rt: Mutex<AwakeRt>,
+    lid: Mutex<LidRt>,
+    /// Last sleep state sent to the root power helper (`None`: unknown, send again).
+    nosleep: Mutex<Option<bool>>,
+    helper_starting: AtomicBool,
     alerts: Mutex<alerts::Engine>,
     outages: Mutex<history::Outages>,
     dns_applied: Mutex<Option<String>>,
@@ -209,6 +220,8 @@ struct AwakeRt {
     total_secs: u64,
     /// Last app-trigger answer: `pgrep` runs at most every 10 s instead of every tick.
     apps_seen: Option<(Instant, bool)>,
+    /// The password dialog was cancelled: this session runs without lid-closed mode.
+    lid_refused: bool,
 }
 
 fn span(secs: u64) -> String {
@@ -252,21 +265,63 @@ fn awake_kill(st: &AppState) {
     }
 }
 
-/// Closed-lid mode for the running session you started yourself. The password dialog runs on
-/// its own thread so the menu and the sampler never wait for it.
-fn lid_attach(st: &AppState) {
-    if lock(&st.awake_rt).by_trigger {
+// ------------------------------------------------------------------ sleep with the lid closed
+
+/// Sleep must stay off while the lid action is armed (it acts with the lid shut) or while a
+/// keep-awake session you started should survive closing the lid.
+fn want_nosleep(st: &AppState) -> bool {
+    let awake_lid = lock(&st.cfg).awake.lid;
+    lock(&st.lid).armed
+        || awake_lid && {
+            let rt = lock(&st.awake_rt);
+            rt.active && !rt.by_trigger && !rt.lid_refused
+        }
+}
+
+/// Brings `pmset disablesleep` in line with `want_nosleep` through the root power helper,
+/// starting the helper (one password dialog, on its own thread) the first time it is needed.
+/// Cheap when nothing changed, so the sampler calls it every tick.
+fn sync_nosleep(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let want = want_nosleep(&st);
+    if *lock(&st.nosleep) == Some(want) || st.helper_starting.load(Relaxed) {
         return;
     }
-    let Some(pid) = lock(&st.awake).as_ref().map(Child::id) else { return };
+    if tools::helper_send(if want { "nosleep" } else { "sleep" }) || !want {
+        // No helper and nothing to switch off: sleep is already normal.
+        *lock(&st.nosleep) = Some(want);
+        return;
+    }
+    st.helper_starting.store(true, Relaxed);
+    let a = app.clone();
     thread::spawn(move || {
-        if let Err(e) = tools::lid_hold(pid) {
-            alerts::notify("Closed-lid mode is off", &format!("The Mac will sleep when you close the lid ({e})."));
+        let st = a.state::<AppState>();
+        match tools::helper_start(std::process::id()) {
+            Ok(()) => {
+                // The helper opens its pipe a moment after the dialog closes.
+                for _ in 0..30 {
+                    if tools::helper_send("ping") {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                *lock(&st.nosleep) = None;
+            }
+            Err(e) => {
+                if std::mem::take(&mut lock(&st.lid).armed) {
+                    lid_log(&st, "not armed: no administrator password");
+                    sync_lid_menu(&st, true);
+                }
+                lock(&st.awake_rt).lid_refused = true;
+                alerts::notify("Sleep was not changed", &format!("Closing the lid sleeps the Mac as usual ({e})."));
+            }
         }
+        st.helper_starting.store(false, Relaxed);
+        sync_nosleep(&a);
     });
 }
 
-fn lid_toggle(app: &AppHandle) {
+fn awake_lid_toggle(app: &AppHandle) {
     let st = app.state::<AppState>();
     let on = {
         let mut g = lock(&st.cfg);
@@ -276,10 +331,272 @@ fn lid_toggle(app: &AppHandle) {
         c.awake.lid
     };
     if let Some(m) = st.menu.get() {
-        let _ = m.lid.set_checked(on);
+        let _ = m.awake_lid.set_checked(on);
     }
-    if on && awake_on(&st) {
-        lid_attach(&st);
+    sync_nosleep(app);
+}
+
+// ------------------------------------------------------------------ lid action (Lidkill)
+
+/// Runtime state of the lid action. Arming is deliberately not saved: it needs the
+/// administrator password, so it only comes back at launch when `arm_at_launch` says so.
+#[derive(Default)]
+struct LidRt {
+    armed: bool,
+    /// Timed arm: disarm at this instant.
+    until: Option<Instant>,
+    skip_next: bool,
+    /// Countdown running: the action fires at this instant unless the lid opens.
+    pending: Option<Instant>,
+    /// Bumped whenever a countdown starts or is cancelled, so a stale one cannot fire.
+    gen: u64,
+    log: VecDeque<String>,
+}
+
+fn lid_action_name(action: &str) -> &'static str {
+    match action {
+        "reboot" => "restart",
+        "hard" => "hard shut down",
+        "hard-restart" => "hard restart",
+        _ => "power off",
+    }
+}
+
+fn lid_log(st: &AppState, msg: impl Into<String>) {
+    let line = format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), msg.into());
+    let mut rt = lock(&st.lid);
+    if rt.log.len() == 30 {
+        rt.log.pop_front();
+    }
+    rt.log.push_back(line);
+}
+
+fn secs_until(t: Instant) -> u64 {
+    t.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64
+}
+
+/// Updates the "Lid Action" submenu; `force` after a click, because a check item toggles itself.
+fn sync_lid_menu(st: &AppState, force: bool) {
+    let Some(m) = st.menu.get() else { return };
+    let (armed, skip, pending, until) = {
+        let rt = lock(&st.lid);
+        (rt.armed, rt.skip_next, rt.pending, rt.until)
+    };
+    let action = lid_action_name(&lock(&st.cfg).lid.action);
+    let title = match (pending, until) {
+        (Some(at), _) => format!("Lid Action · {action} in {} s", secs_until(at)),
+        _ if !armed => "Lid Action".to_string(),
+        (_, Some(u)) => format!("Lid Action · armed, {} left", span(secs_until(u))),
+        _ => "Lid Action · armed".to_string(),
+    };
+    let now = (title, armed, skip, pending.is_some());
+    let mut shown = lock(&m.lid_shown);
+    if force || *shown != now {
+        let _ = m.lid_menu.set_text(&now.0);
+        let _ = m.lid_armed.set_checked(armed);
+        let _ = m.lid_skip.set_checked(skip);
+        let _ = m.lid_cancel.set_enabled(now.3);
+        *shown = now;
+    }
+}
+
+/// Why a lid close should be ignored right now, if it should.
+fn lid_blocked(cfg: &LidSettings) -> Option<String> {
+    if cfg.when != "any" {
+        // Read fresh: the sampler's copy can be a minute old on battery.
+        if let Some(b) = iokit::battery() {
+            if b.plugged != (cfg.when == "ac") {
+                return Some(if b.plugged { "on the power adapter".into() } else { "on battery".into() });
+            }
+        }
+    }
+    if cfg.ignore_external && lid::external_displays() > 0 {
+        return Some("an external display is connected".into());
+    }
+    None
+}
+
+fn lid_fire(st: &AppState, cfg: &LidSettings) {
+    let name = lid_action_name(&cfg.action);
+    if cfg.dry_run {
+        lid_log(st, format!("dry run: would {name} now"));
+        alerts::notify("Lid action (dry run)", &format!("Would {name} now. Turn off dry run to do it for real."));
+    } else if tools::helper_send(&cfg.action) {
+        lid_log(st, format!("{name} now"));
+    } else {
+        lid_log(st, format!("could not {name}: the power helper is not running"));
+        alerts::notify("Lid action failed", "The power helper is not running. Arm again to restart it.");
+    }
+}
+
+/// Every lid change, on the `bw-lid` thread.
+fn lid_event(app: &AppHandle, closed: bool) {
+    let st = app.state::<AppState>();
+    if !closed {
+        let cancelled = {
+            let mut rt = lock(&st.lid);
+            rt.gen += 1;
+            rt.pending.take().is_some()
+        };
+        if cancelled {
+            lid_log(&st, "lid opened: countdown cancelled");
+            sync_lid_menu(&st, false);
+        }
+        return;
+    }
+    if !lock(&st.lid).armed {
+        return;
+    }
+    if std::mem::take(&mut lock(&st.lid).skip_next) {
+        lid_log(&st, "lid closed: skipped once as asked");
+        sync_lid_menu(&st, false);
+        return;
+    }
+    let cfg = lock(&st.cfg).lid.clone();
+    if let Some(why) = lid_blocked(&cfg) {
+        lid_log(&st, format!("lid closed: ignored, {why}"));
+        return;
+    }
+    if cfg.delay_s == 0 {
+        lid_fire(&st, &cfg);
+        return;
+    }
+    let delay = Duration::from_secs(cfg.delay_s.into());
+    let gen = {
+        let mut rt = lock(&st.lid);
+        rt.gen += 1;
+        rt.pending = Some(Instant::now() + delay);
+        rt.gen
+    };
+    let name = lid_action_name(&cfg.action);
+    lid_log(&st, format!("lid closed: {name} in {} s", cfg.delay_s));
+    if cfg.notify {
+        alerts::notify("Lid closed", &format!("Barwatch will {name} in {} s. Open the lid to cancel.", cfg.delay_s));
+    }
+    sync_lid_menu(&st, false);
+    st.wake();
+    let a = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let st = a.state::<AppState>();
+        {
+            let mut rt = lock(&st.lid);
+            if rt.gen != gen || rt.pending.take().is_none() || !rt.armed {
+                return;
+            }
+        }
+        sync_lid_menu(&st, false);
+        // Check again at the moment of action: settings, the lid itself and the conditions.
+        let cfg = lock(&st.cfg).lid.clone();
+        if lid::closed() == Some(false) {
+            lid_log(&st, "lid is open: cancelled");
+        } else if let Some(why) = lid_blocked(&cfg) {
+            lid_log(&st, format!("cancelled, {why}"));
+        } else {
+            lid_fire(&st, &cfg);
+        }
+    });
+}
+
+/// Arms the lid action, for `secs` or until disarmed.
+fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if !lid::has_lid() {
+        sync_lid_menu(&st, true);
+        return Err("this Mac has no lid".into());
+    }
+    let a = app.clone();
+    lid::watch(move |closed| lid_event(&a, closed));
+    {
+        let mut rt = lock(&st.lid);
+        rt.armed = true;
+        rt.until = secs.map(|s| Instant::now() + Duration::from_secs(s));
+    }
+    let action = lock(&st.cfg).lid.action.clone();
+    lid_log(
+        &st,
+        match secs {
+            Some(s) => format!("armed for {}: closing the lid will {}", span(s), lid_action_name(&action)),
+            None => format!("armed: closing the lid will {}", lid_action_name(&action)),
+        },
+    );
+    sync_lid_menu(&st, true);
+    sync_nosleep(app);
+    st.wake();
+    Ok(())
+}
+
+fn lid_disarm(app: &AppHandle, why: &str) {
+    let st = app.state::<AppState>();
+    {
+        let mut rt = lock(&st.lid);
+        if !rt.armed {
+            drop(rt);
+            sync_lid_menu(&st, true);
+            return;
+        }
+        rt.armed = false;
+        rt.until = None;
+        rt.pending = None;
+        rt.gen += 1;
+    }
+    lid_log(&st, format!("disarmed ({why})"));
+    sync_lid_menu(&st, true);
+    sync_nosleep(app);
+    st.wake();
+}
+
+fn lid_skip(app: &AppHandle, on: bool) {
+    let st = app.state::<AppState>();
+    lock(&st.lid).skip_next = on;
+    lid_log(&st, if on { "the next lid close will be ignored" } else { "skip cleared" });
+    sync_lid_menu(&st, true);
+}
+
+fn lid_cancel(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let cancelled = {
+        let mut rt = lock(&st.lid);
+        rt.gen += 1;
+        rt.pending.take().is_some()
+    };
+    if cancelled {
+        lid_log(&st, "countdown cancelled from the menu");
+    }
+    sync_lid_menu(&st, true);
+}
+
+/// Once per sampler tick: the arm timer and the menu countdown.
+fn lid_tick(app: &AppHandle, st: &AppState) {
+    if lock(&st.lid).until.is_some_and(|u| Instant::now() >= u) {
+        lid_disarm(app, "the arm timer ended");
+        alerts::notify("Lid action disarmed", "The arm timer ended. Closing the lid sleeps the Mac as usual.");
+    }
+    sync_lid_menu(st, false);
+}
+
+#[derive(Serialize)]
+struct LidView {
+    supported: bool,
+    armed: bool,
+    armed_left: Option<u64>,
+    pending_left: Option<u64>,
+    skip_next: bool,
+    action: &'static str,
+    log: Vec<String>,
+}
+
+fn lid_view(st: &AppState) -> LidView {
+    let action = lid_action_name(&lock(&st.cfg).lid.action);
+    let rt = lock(&st.lid);
+    LidView {
+        supported: lid::has_lid(),
+        armed: rt.armed,
+        armed_left: rt.until.map(secs_until),
+        pending_left: rt.pending.map(secs_until),
+        skip_next: rt.skip_next,
+        action,
+        log: rt.log.iter().rev().cloned().collect(),
     }
 }
 
@@ -303,8 +620,9 @@ fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
             rt.blocked = false;
         }
     }
-    if on && cfg.lid {
-        lid_attach(&st);
+    if on {
+        lock(&st.awake_rt).lid_refused = false;
+        sync_nosleep(app);
     }
     if on && cfg.notify {
         alerts::notify("Keeping your Mac awake", &secs.map_or("Until you stop it.".to_string(), |s| format!("For {}.", span(s))));
@@ -343,6 +661,7 @@ fn awake_stop(app: &AppHandle) {
         lock(&st.awake_rt).blocked = true;
     }
     awake_finish(&st, "You stopped it.");
+    sync_nosleep(app);
 }
 
 /// The plain on switch uses the default session length from the settings.
@@ -456,6 +775,7 @@ fn spawn_sampler(app: AppHandle) {
                 let ui = st.ui_open.load(Relaxed) > 0;
                 let timer = timer_left(&st);
                 let mut on_battery = false;
+                lid_tick(&a, &st);
                 if cfg.paused {
                     let a2 = a.clone();
                     let _ = a.run_on_main_thread(move || bar::mark_paused(&mut lock(&a2.state::<AppState>().bar)));
@@ -475,6 +795,7 @@ fn spawn_sampler(app: AppHandle) {
                     let view = lock(&st.ping).view();
                     awake_tick(&a, &st, &cfg, &snap, timer.is_some());
                     sync_awake_text(&st);
+                    sync_nosleep(&a);
 
                     let now = history::unix_now();
                     let event = {
@@ -506,7 +827,8 @@ fn spawn_sampler(app: AppHandle) {
                     k => st.trim_in.store(k - 1, Relaxed),
                 }
                 let every = if on_battery { cfg.bar_interval_s.max(cfg.battery_interval_s) } else { cfg.bar_interval_s };
-                thread::park_timeout(Duration::from_secs(if ui || timer.is_some() { 1 } else { u64::from(every) }));
+                let countdown = lock(&st.lid).pending.is_some();
+                thread::park_timeout(Duration::from_secs(if ui || countdown || timer.is_some() { 1 } else { u64::from(every) }));
             }
         })
         .expect("spawn sampler");
@@ -543,7 +865,26 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
             &MenuItem::with_id(app, "awake_480", "8 hours", true, None::<&str>)?,
         ],
     )?;
-    let lid = CheckMenuItem::with_id(app, "lid", "Keep awake with lid closed", true, cfg.awake.lid, None::<&str>)?;
+    let awake_lid = CheckMenuItem::with_id(app, "awake_lid", "Keep awake with lid closed", true, cfg.awake.lid, None::<&str>)?;
+    let lid_armed = CheckMenuItem::with_id(app, "lid_arm", "Armed", true, false, None::<&str>)?;
+    let lid_skip = CheckMenuItem::with_id(app, "lid_skip", "Skip next lid close", true, false, None::<&str>)?;
+    let lid_cancel = MenuItem::with_id(app, "lid_cancel", "Cancel pending action", false, None::<&str>)?;
+    let lid_menu = Submenu::with_items(
+        app,
+        "Lid Action",
+        true,
+        &[
+            &lid_armed,
+            &MenuItem::with_id(app, "lid_arm_60", "Arm for 1 hour", true, None::<&str>)?,
+            &MenuItem::with_id(app, "lid_arm_240", "Arm for 4 hours", true, None::<&str>)?,
+            &MenuItem::with_id(app, "lid_arm_480", "Arm for 8 hours", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &lid_skip,
+            &lid_cancel,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "lid_settings", "Lid Action Settings…", true, None::<&str>)?,
+        ],
+    )?;
     let timer = Submenu::with_items(
         app,
         "Timer",
@@ -572,9 +913,22 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     if let Some((h, r)) = &hide_items {
         items.extend([h as &dyn IsMenuItem<Wry>, r]);
     }
-    items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &lid, &timer, &pause, &s3, &quit]);
+    items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &awake_lid, &lid_menu, &timer, &pause, &s3, &quit]);
     let menu = Menu::with_items(app, &items)?;
-    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake, awake_text: Mutex::default(), lid })
+    Ok(MenuParts {
+        menu,
+        rows: Mutex::new(rows),
+        pause,
+        hide: hide_items.map(|(h, _)| h),
+        awake,
+        awake_text: Mutex::default(),
+        awake_lid,
+        lid_menu,
+        lid_armed,
+        lid_skip,
+        lid_cancel,
+        lid_shown: Mutex::default(),
+    })
 }
 
 fn toggle_pause(app: &AppHandle) -> bool {
@@ -604,7 +958,27 @@ fn on_menu(app: &AppHandle, id: &str) {
         "hide" => hide_toggle(app),
         "reveal_all" => hide_reveal_all(app),
         "awake" => awake_set(app, !awake_on(&st)),
-        "lid" => lid_toggle(app),
+        "awake_lid" => awake_lid_toggle(app),
+        "lid_arm" => {
+            if lock(&st.lid).armed {
+                lid_disarm(app, "from the menu");
+            } else if let Err(e) = lid_arm(app, None) {
+                alerts::notify("Lid action", &format!("Not armed: {e}."));
+            }
+        }
+        id if id.starts_with("lid_arm_") => {
+            if let Ok(m) = id[8..].parse::<u64>() {
+                if let Err(e) = lid_arm(app, Some(m * 60)) {
+                    alerts::notify("Lid action", &format!("Not armed: {e}."));
+                }
+            }
+        }
+        "lid_skip" => {
+            let on = !lock(&st.lid).skip_next;
+            lid_skip(app, on);
+        }
+        "lid_cancel" => lid_cancel(app),
+        "lid_settings" => ui::open_section(app, "lid"),
         id if id.starts_with("awake_") => {
             if let Ok(m) = id[6..].parse::<u64>() {
                 awake_start(app, (m > 0).then_some(m * 60), false);
@@ -791,6 +1165,7 @@ struct Dash {
     timer: Option<(u64, u64)>,
     outages: Vec<history::Outage>,
     hide: hide::Mode,
+    lid: LidView,
 }
 
 /// `BARWATCH_DEBUG=1` logs UI calls, which is how a headless run proves the web view loaded.
@@ -856,11 +1231,10 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     }
     if let Some(m) = st.menu.get() {
         let _ = m.pause.set_checked(new.paused);
-        let _ = m.lid.set_checked(new.awake.lid);
+        let _ = m.awake_lid.set_checked(new.awake.lid);
     }
-    if new.awake.lid && !old.awake.lid && awake_on(st) {
-        lid_attach(st);
-    }
+    sync_lid_menu(st, false);
+    sync_nosleep(app);
     st.wake();
     Ok(new)
 }
@@ -987,6 +1361,17 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
             _ => timer_stop(&st),
         },
         "quit" => app.exit(0),
+        "lid" => match arg {
+            "off" => lid_disarm(app, "from the command line"),
+            "skip" => lid_skip(app, true),
+            "cancel" => lid_cancel(app),
+            "status" => {}
+            "on" | "" => lid_arm(app, None)?,
+            a => match a.parse::<u64>() {
+                Ok(m) if (1..=10_080).contains(&m) => lid_arm(app, Some(m * 60))?,
+                _ => return Err("use: barwatch lid on|off|<minutes>|skip|cancel|status".into()),
+            },
+        },
         "status" => {}
         other => return Err(format!("unknown action `{other}`")),
     }
@@ -996,6 +1381,7 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
         "paused": lock(&st.cfg).paused,
         "awake": awake_on(&st),
         "awake_left": awake_left(&st),
+        "lid": lid_view(&st),
         "timer_left": timer_left(&st).map(|t| t.0),
     }))
 }
@@ -1025,6 +1411,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 timer: timer_left(&st),
                 outages,
                 hide: hide::mode(),
+                lid: lid_view(&st),
             })
         }
         "settings_get" => {
@@ -1132,6 +1519,24 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             awake_start(app, (m > 0).then_some(m * 60), false);
             to_json(awake_on(&st))
         }
+        "lid_status" => to_json(lid_view(&st)),
+        "lid_arm" => {
+            let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(10_080);
+            lid_arm(app, (m > 0).then_some(m * 60))?;
+            to_json(lid_view(&st))
+        }
+        "lid_disarm" => {
+            lid_disarm(app, "from Barwatch");
+            to_json(lid_view(&st))
+        }
+        "lid_skip" => {
+            lid_skip(app, bool_arg(&args, "on")?);
+            to_json(lid_view(&st))
+        }
+        "lid_cancel" => {
+            lid_cancel(app);
+            to_json(lid_view(&st))
+        }
         "awake_set" => {
             awake_set(app, bool_arg(&args, "on")?);
             to_json(awake_on(&st))
@@ -1226,6 +1631,9 @@ pub fn run() {
                 timer: Mutex::new(None),
                 awake: Mutex::new(None),
                 awake_rt: Mutex::new(AwakeRt::default()),
+                lid: Mutex::new(LidRt::default()),
+                nosleep: Mutex::new(None),
+                helper_starting: AtomicBool::new(false),
                 alerts: Mutex::new(alerts::Engine::default()),
                 outages: Mutex::new(history::Outages::load(&data_dir.join("outages.json"))),
                 dns_applied: Mutex::new(None),
@@ -1282,6 +1690,11 @@ pub fn run() {
             if first_run && std::env::var_os("BARWATCH_NO_WELCOME").is_none() {
                 let _ = cfg.save(&st.cfg_path);
                 ui::welcome(&handle);
+            }
+            if cfg.lid.arm_at_launch {
+                if let Err(e) = lid_arm(&handle, None) {
+                    eprintln!("barwatch: lid action: {e}");
+                }
             }
             if cfg.awake.start_at_launch {
                 awake_set(&handle, true);
