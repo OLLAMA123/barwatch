@@ -306,6 +306,83 @@ pub fn helper_start(pid: u32) -> Result<(), String> {
     .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })
 }
 
+// ---------------------------------------------------------------- lid hook
+
+/// Checks a lid hook before every run: an absolute path to an executable regular file that
+/// belongs to you, that other users cannot change, in a folder they cannot swap it in.
+pub fn check_hook(raw: &str) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("no script chosen".into());
+    }
+    if !std::path::Path::new(raw).is_absolute() {
+        return Err("use a full path, like /Users/you/bin/before-lid.sh".into());
+    }
+    let path = std::fs::canonicalize(raw).map_err(|_| "the script does not exist".to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    let mode = meta.permissions().mode();
+    // SAFETY: getuid cannot fail.
+    let me = unsafe { libc::getuid() };
+    if !meta.is_file() {
+        return Err("that is not a file".into());
+    }
+    if meta.uid() != me {
+        return Err("the script must belong to you".into());
+    }
+    if mode & 0o022 != 0 {
+        return Err("other users can change the script (fix: chmod go-w)".into());
+    }
+    if mode & 0o100 == 0 {
+        return Err("the script is not executable (fix: chmod u+x)".into());
+    }
+    if let Some(dir) = path.parent().and_then(|d| std::fs::metadata(d).ok()) {
+        let dm = dir.permissions().mode();
+        // A sticky folder (like /tmp) stops others from replacing files they do not own.
+        if dm & 0o022 != 0 && dm & 0o1000 == 0 {
+            return Err("other users can replace files in the script's folder".into());
+        }
+    }
+    Ok(path)
+}
+
+/// Runs the lid hook as you, never as root, with no shell and no arguments, under a hard time
+/// limit. It gets its own process group so a timeout also stops anything it started. Output is
+/// discarded. `test` sets `BARWATCH_LID_TEST=1` so a script can tell a trial run apart.
+pub fn run_hook(raw: &str, action: &str, secs: u32, test: bool) -> Result<String, String> {
+    use std::os::unix::process::CommandExt;
+    let path = check_hook(raw)?;
+    let t0 = Instant::now();
+    let mut child = Command::new(&path)
+        .env("BARWATCH_LID_ACTION", action)
+        .env("LIDKILL_MODE", action)
+        .env("BARWATCH_LID_TEST", if test { "1" } else { "0" })
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start it ({e})"))?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return match status.code() {
+                Some(0) => Ok(format!("finished in {:.1} s", t0.elapsed().as_secs_f32())),
+                Some(c) => Err(format!("exited with status {c}")),
+                None => Err("was stopped by a signal".into()),
+            };
+        }
+        if t0.elapsed() >= Duration::from_secs(secs.clamp(1, 30).into()) {
+            // SAFETY: signals the hook's own process group, created by `process_group(0)`.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(format!("timed out after {secs} s and was stopped"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Sleeps the display (`display`) or the Mac (`sleep`); anything else does nothing.
 pub fn power_now(action: &str) -> Result<&'static str, String> {
     let arg = match action {
@@ -332,6 +409,37 @@ pub fn process_running(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lid_hooks_are_checked_and_time_limited() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("bw-hook-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = |name: &str, body: &str, mode: u32| {
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert!(check_hook("").is_err());
+        assert!(check_hook("bin/hook.sh").is_err(), "relative paths are refused");
+        assert!(check_hook(&dir.join("missing.sh").to_string_lossy()).is_err());
+        assert!(check_hook(&script("plain.sh", "true", 0o644)).is_err(), "not executable");
+        assert!(check_hook(&script("open.sh", "true", 0o777)).is_err(), "world-writable");
+
+        let out = dir.join("out.txt");
+        let ok = script("ok.sh", &format!("echo \"$BARWATCH_LID_ACTION $LIDKILL_MODE $BARWATCH_LID_TEST\" > '{}'", out.display()), 0o700);
+        assert!(run_hook(&ok, "reboot", 5, true).is_ok());
+        assert_eq!(fs::read_to_string(&out).unwrap().trim(), "reboot reboot 1");
+        assert!(run_hook(&script("fail.sh", "exit 3", 0o700), "poweroff", 5, false).unwrap_err().contains('3'));
+
+        let t0 = Instant::now();
+        let slow = script("slow.sh", "sleep 20", 0o700);
+        assert!(run_hook(&slow, "poweroff", 1, false).unwrap_err().contains("timed out"));
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     /// Runs the helper script unprivileged (its `pmset` calls just fail) and only ever sends
     /// `ping` and `quit`: it must end on `quit`, remove its pipe, and end when its owner dies.

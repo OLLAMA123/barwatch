@@ -26,7 +26,7 @@
   const GB = 1073741824;
   let settings = { bar: ["cpu", "mem", "ping"], bar_mode: "items", bar_labels: true, bar_interval_s: 2, widgets: { cpu: "line" }, ping_hosts: ["1.1.1.1", "8.8.8.8"], ping_interval_s: 2,
     ping_warn_ms: 200, loss_window: 50, loss_mode: "passive", active_interval_s: 30, active_burst: 5, dns_probe: true, captive_check: true, dns_auto_revert: false, public_ip: false,
-    battery_interval_s: 0, bar_text_only: false, lid: { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false, arm_at_launch: false }, paused: false, dock_icon: false, material: "solid", awake: { display: true, notify: true, start_at_launch: false, low_battery: 15, on_power: false, apps: ["Xcode"], wifi: [], battery_above: 0, cpu_above: 0, lid: false, default_minutes: 0, end_action: "none", timer: false, max_temp_c: 0 }, clocks: ["America/New_York", "Europe/Berlin", "Asia/Tokyo"],
+    battery_interval_s: 0, bar_text_only: false, lid: { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false, arm_at_launch: false, hook_enabled: false, hook: "", hook_timeout_s: 5 }, paused: false, dock_icon: false, material: "solid", awake: { display: true, notify: true, start_at_launch: false, low_battery: 15, on_power: false, apps: ["Xcode"], wifi: [], battery_above: 0, cpu_above: 0, lid: false, default_minutes: 0, end_action: "none", timer: false, max_temp_c: 0 }, clocks: ["America/New_York", "Europe/Berlin", "Asia/Tokyo"],
     alerts: { enabled: false, cpu_pct: 90, cpu_secs: 30, mem_critical: true, disk_free_pct: 10, battery_low: 20, battery_full: false, temp_c: 95, ping_ms: 0, loss_pct: 20, outage: true, captive: true, cooldown_min: 10 },
     hide: { enabled: false, auto_rehide_s: 10, visible: ["com.apple.Safari"], always_hidden: ["com.spotify.client"], system_items: [0, 1, 2, 3, 4, 5, 6, 7, 8], hover: false, hover_delay_ms: 300, click_away: true, chevron: true, chevron_style: "chevron" } };
   let awake = false, timer = null, hideMode = "all";
@@ -65,7 +65,7 @@
     hide_mode: ({ mode }) => { hideMode = mode; return { supported: true, active: mode !== "all", mode, backend: "assessment", note: "" }; },
     running_apps: () => [{ id: "com.apple.systemuiserver", name: "System extras (Siri, Time Machine, VPN…)" }, { id: "com.apple.Safari", name: "Safari" }, { id: "com.tailscale.ipn.macos", name: "Tailscale" }, { id: "com.spotify.client", name: "Spotify" }],
     lid_status: () => lid, lid_arm: ({ minutes }) => Object.assign(lid, { armed: true, armed_left: minutes ? minutes * 60 : null }), lid_disarm: () => Object.assign(lid, { armed: false, armed_left: null, pending_left: null }),
-    lid_skip: ({ on }) => Object.assign(lid, { skip_next: on }), lid_cancel: () => Object.assign(lid, { pending_left: null }),
+    lid_skip: ({ on }) => Object.assign(lid, { skip_next: on }), lid_cancel: () => Object.assign(lid, { pending_left: null }), lid_hook_test: () => "The script finished in 0.2 s.",
     awake_set: ({ on }) => (awake = on), awake_start: () => (awake = true), timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
     icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Barwatch 0.2.0\nmacOS 27.2.1",
     autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
