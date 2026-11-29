@@ -127,6 +127,8 @@ pub struct Want {
     pub gpu: bool,
     pub battery: bool,
     pub temps: bool,
+    /// Wi-Fi name, for the keep-awake network trigger.
+    pub wifi: bool,
     /// UI is open: also read per-core load, interfaces, Wi-Fi, sensors and Bluetooth.
     pub detail: bool,
 }
@@ -157,6 +159,8 @@ pub struct Sampler {
     usage_saved: Instant,
     batt: Option<iokit::Battery>,
     temps: Vec<Temp>,
+    /// Sensor list, kept between ticks: enumerating it is far dearer than refreshing it.
+    comps: Option<Components>,
 }
 
 #[cfg(target_os = "macos")]
@@ -260,6 +264,7 @@ impl Sampler {
             usage_saved: Instant::now(),
             batt: None,
             temps: vec![],
+            comps: None,
         }
     }
 
@@ -324,6 +329,9 @@ impl Sampler {
                     gpu_name = first.model().map(str::to_string);
                 }
             }
+        } else {
+            // Not shown anywhere: free the GPU list instead of keeping it after the UI closed.
+            self.gpus = None;
         }
 
         let cpu = self.sys.global_cpu_usage();
@@ -384,9 +392,20 @@ impl Sampler {
         }
         s.battery = self.batt.clone();
         if want.temps || want.detail {
-            self.temps = read_temps();
+            if self.comps.is_none() {
+                self.comps = Components::new_with_refreshed_list().ok();
+            }
+            if let Some(c) = self.comps.as_mut() {
+                c.refresh(false);
+                self.temps = read_temps(c);
+            }
             (s.cpu_temp, s.gpu_temp) = summarize_temps(&self.temps);
             s.temps = self.temps.clone();
+        } else {
+            self.comps = None;
+        }
+        if want.wifi && !want.detail {
+            s.wifi = crate::wifi::read();
         }
         if want.detail {
             s.uptime = System::uptime().unwrap_or(0);
@@ -419,8 +438,7 @@ impl Sampler {
     }
 }
 
-fn read_temps() -> Vec<Temp> {
-    let Ok(c) = Components::new_with_refreshed_list() else { return vec![] };
+fn read_temps(c: &Components) -> Vec<Temp> {
     let mut t: Vec<Temp> = c
         .iter()
         .filter_map(|c| c.temperature().map(|v| Temp { label: c.label().to_string(), c: v }))
@@ -539,7 +557,7 @@ mod tests {
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let want = Want { gpu: false, battery: false, temps: true, detail: true };
+        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true };
         s.tick(&want);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let snap = s.tick(&want);
@@ -555,7 +573,7 @@ mod tests {
     #[test]
     #[ignore]
     fn print_sensors() {
-        let t = read_temps();
+        let t = Components::new_with_refreshed_list().map(|c| read_temps(&c)).unwrap_or_default();
         t.iter().for_each(|x| println!("{:>28} {:.1}", x.label, x.c));
         println!("summary: {:?}", summarize_temps(&t));
         let w = crate::wifi::read();

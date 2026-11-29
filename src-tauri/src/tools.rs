@@ -258,6 +258,29 @@ pub fn keep_awake(display: bool, secs: Option<u64>) -> std::io::Result<Child> {
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
+/// Closed-lid mode: `pmset disablesleep 1` until the keep-awake process `pid` exits. A root
+/// watcher restores sleep when it does, so quitting, a crash or the end of a timed session can
+/// never leave sleep switched off. Asks for the administrator password.
+pub fn lid_hold(pid: u32) -> Result<(), String> {
+    // The second `disablesleep 1` wins a race with the watcher of a session this one replaced.
+    crate::dns::admin(&format!(
+        "/usr/bin/pmset -a disablesleep 1; /usr/bin/nohup /bin/sh -c '/bin/sleep 3; /usr/bin/pmset -a disablesleep 1; \
+         while /bin/kill -0 {pid} 2>/dev/null; do /bin/sleep 2; done; /usr/bin/pmset -a disablesleep 0' >/dev/null 2>&1 &"
+    ))
+}
+
+/// Sleeps the display (`display`) or the Mac (`sleep`); anything else does nothing.
+pub fn power_now(action: &str) -> Result<&'static str, String> {
+    let arg = match action {
+        "display" => "displaysleepnow",
+        "sleep" => "sleepnow",
+        other => return Err(format!("unknown power action `{other}`")),
+    };
+    // `status`, not `spawn`: a spawned child nobody waits for stays a zombie.
+    Command::new("/usr/bin/pmset").arg(arg).stdin(Stdio::null()).stdout(Stdio::null()).status().map_err(|e| e.to_string())?;
+    Ok(arg)
+}
+
 /// Whether a process with this exact name (any case) is running.
 pub fn process_running(name: &str) -> bool {
     Command::new("/usr/bin/pgrep")

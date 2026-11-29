@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Keep awake with the lid closed**: new option (Settings › Keep awake, and the menu) keeps a session you start running with the lid shut. It asks for the administrator password once per session; a watcher restores normal sleep as soon as the session ends, times out, or Barwatch quits or crashes.
+- **New settings**: default session length for the menu switch / `barwatch awake` / launch option; sleep the display or the Mac when a timed session ends; keep awake while the countdown timer runs; end a session when the CPU gets too hot; slower menu bar updates on battery.
+- **Performance**: settings are shared behind an `Arc` instead of deep-cloned twice per tick; the ping view is no longer cloned per tick; the sensor list is kept and refreshed instead of re-enumerated every tick, and freed (with the GPU list) when nothing shows it; the running-app trigger runs `pgrep` at most every 10 s instead of every tick; `open` and `pmset` children are reaped instead of left as zombies.
+- Fix: the Wi-Fi keep-awake trigger only worked while the dashboard was open.
+
 ## 0.3.0
 
 - **Liquid Glass look**: glass capsule tab bar and dock, glass cards and switches, rounded panel. Optional see-through dashboard over real Liquid Glass (macOS 26+) or a frosted blur (Settings › General › Dashboard material); the default Solid is lightest (about 100 MB for the whole dashboard while open, versus about 330 MB see-through), and Barwatch itself idles at about 20 MB. Simple Apple-style colours: system accent, monochrome icons, no logos or gradients.

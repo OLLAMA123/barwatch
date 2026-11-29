@@ -52,10 +52,12 @@ struct MenuParts {
     pause: CheckMenuItem<Wry>,
     hide: Option<CheckMenuItem<Wry>>,
     awake: CheckMenuItem<Wry>,
+    lid: CheckMenuItem<Wry>,
 }
 
 pub struct AppState {
-    pub cfg: Mutex<Settings>,
+    /// Behind an `Arc` so the once-per-tick read is a pointer copy, not a deep clone.
+    pub cfg: Mutex<Arc<Settings>>,
     cfg_path: PathBuf,
     data_dir: PathBuf,
     snap: Mutex<Arc<stats::Snapshot>>,
@@ -129,7 +131,7 @@ fn menu_rows(cfg: &Settings, s: &stats::Snapshot, v: &ping::View) -> Vec<String>
 }
 
 /// Menu rows are updated here; the status item widgets are drawn and pushed on the main thread.
-fn refresh(app: &AppHandle, st: &AppState, cfg: &Settings, s: Arc<stats::Snapshot>, v: ping::View, ctx: bar::Ctx) {
+fn refresh(app: &AppHandle, st: &AppState, cfg: &Arc<Settings>, s: Arc<stats::Snapshot>, v: ping::View, ctx: bar::Ctx) {
     if let Some(m) = st.menu.get() {
         for ((item, last), text) in lock(&m.rows).iter_mut().zip(menu_rows(cfg, &s, &v)) {
             if *last != text {
@@ -138,7 +140,7 @@ fn refresh(app: &AppHandle, st: &AppState, cfg: &Settings, s: Arc<stats::Snapsho
             }
         }
     }
-    let (a, cfg) = (app.clone(), cfg.clone());
+    let (a, cfg) = (app.clone(), Arc::clone(cfg));
     let _ = app.run_on_main_thread(move || {
         let st = a.state::<AppState>();
         bar::update(&mut lock(&st.bar), &cfg, &s, &v, &ctx);
@@ -203,6 +205,8 @@ struct AwakeRt {
     started: Option<Instant>,
     sessions: u32,
     total_secs: u64,
+    /// Last app-trigger answer: `pgrep` runs at most every 10 s instead of every tick.
+    apps_seen: Option<(Instant, bool)>,
 }
 
 fn span(secs: u64) -> String {
@@ -235,6 +239,37 @@ fn awake_kill(st: &AppState) {
     }
 }
 
+/// Closed-lid mode for the running session you started yourself. The password dialog runs on
+/// its own thread so the menu and the sampler never wait for it.
+fn lid_attach(st: &AppState) {
+    if lock(&st.awake_rt).by_trigger {
+        return;
+    }
+    let Some(pid) = lock(&st.awake).as_ref().map(Child::id) else { return };
+    thread::spawn(move || {
+        if let Err(e) = tools::lid_hold(pid) {
+            alerts::notify("Closed-lid mode is off", &format!("The Mac will sleep when you close the lid ({e})."));
+        }
+    });
+}
+
+fn lid_toggle(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let on = {
+        let mut g = lock(&st.cfg);
+        let c = Arc::make_mut(&mut g);
+        c.awake.lid = !c.awake.lid;
+        let _ = c.save(&st.cfg_path);
+        c.awake.lid
+    };
+    if let Some(m) = st.menu.get() {
+        let _ = m.lid.set_checked(on);
+    }
+    if on && awake_on(&st) {
+        lid_attach(&st);
+    }
+}
+
 /// Starts (or restarts) a session: `secs` of `None` runs until stopped.
 fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
     let st = app.state::<AppState>();
@@ -254,6 +289,9 @@ fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
         if !by_trigger {
             rt.blocked = false;
         }
+    }
+    if on && cfg.lid {
+        lid_attach(&st);
     }
     if on && cfg.notify {
         alerts::notify("Keeping your Mac awake", &secs.map_or("Until you stop it.".to_string(), |s| format!("For {}.", span(s))));
@@ -294,19 +332,39 @@ fn awake_stop(app: &AppHandle) {
     awake_finish(&st, "You stopped it.");
 }
 
+/// The plain on switch uses the default session length from the settings.
 fn awake_set(app: &AppHandle, on: bool) {
     if on {
-        awake_start(app, None, false);
+        let m = u64::from(lock(&app.state::<AppState>().cfg).awake.default_minutes);
+        awake_start(app, (m > 0).then_some(m * 60), false);
     } else {
         awake_stop(app);
     }
 }
 
-/// Once per sampler tick: sessions that ran out, the low-battery limit and the triggers.
-fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snapshot) {
+fn apps_running(st: &AppState, apps: &[String]) -> bool {
+    if apps.is_empty() {
+        return false;
+    }
+    if let Some((t, v)) = lock(&st.awake_rt).apps_seen {
+        if t.elapsed() < Duration::from_secs(10) {
+            return v;
+        }
+    }
+    let v = apps.iter().any(|n| tools::process_running(n));
+    lock(&st.awake_rt).apps_seen = Some((Instant::now(), v));
+    v
+}
+
+/// Once per sampler tick: sessions that ran out, the battery and heat limits and the triggers.
+fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snapshot, timer_on: bool) {
     let a = &cfg.awake;
     if lock(&st.awake_rt).active && !awake_on(st) {
+        let timed_out = lock(&st.awake_rt).end.is_some_and(|e| Instant::now() + Duration::from_secs(2) >= e);
         awake_finish(st, "The time is up.");
+        if timed_out && a.end_action != "none" {
+            let _ = tools::power_now(&a.end_action);
+        }
     }
     let batt = snap.battery.as_ref();
     if a.low_battery > 0 && awake_on(st) && batt.is_some_and(|b| !b.plugged && b.percent <= a.low_battery as f32) {
@@ -314,11 +372,17 @@ fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snap
         lock(&st.awake_rt).blocked = true;
         awake_finish(st, "The battery is low.");
     }
-    let want = a.on_power && batt.is_some_and(|b| b.plugged)
+    if a.max_temp_c > 0 && awake_on(st) && snap.cpu_temp.is_some_and(|t| t >= a.max_temp_c as f32) {
+        awake_kill(st);
+        lock(&st.awake_rt).blocked = true;
+        awake_finish(st, "The Mac got too hot.");
+    }
+    let want = a.timer && timer_on
+        || a.on_power && batt.is_some_and(|b| b.plugged)
         || a.battery_above > 0 && batt.is_some_and(|b| b.percent >= a.battery_above as f32)
         || a.cpu_above > 0 && snap.cpu >= a.cpu_above as f32
         || snap.wifi.as_ref().and_then(|w| w.ssid.as_deref()).is_some_and(|s| a.wifi.iter().any(|n| n == s))
-        || a.apps.iter().any(|n| tools::process_running(n));
+        || apps_running(st, &a.apps);
     let (blocked, by_trigger) = {
         let mut rt = lock(&st.awake_rt);
         if !want || batt.is_some_and(|b| b.plugged) {
@@ -378,6 +442,7 @@ fn spawn_sampler(app: AppHandle) {
                 let cfg = lock(&st.cfg).clone();
                 let ui = st.ui_open.load(Relaxed) > 0;
                 let timer = timer_left(&st);
+                let mut on_battery = false;
                 if cfg.paused {
                     let a2 = a.clone();
                     let _ = a.run_on_main_thread(move || bar::mark_paused(&mut lock(&a2.state::<AppState>().bar)));
@@ -386,16 +451,16 @@ fn spawn_sampler(app: AppHandle) {
                     let aw = &cfg.awake;
                     let want = stats::Want {
                         gpu: has("gpu"),
-                        battery: has("batt") || aw.low_battery > 0 || aw.on_power || aw.battery_above > 0,
-                        temps: has("temp"),
+                        battery: has("batt") || aw.low_battery > 0 || aw.on_power || aw.battery_above > 0 || cfg.battery_interval_s > 0,
+                        temps: has("temp") || aw.max_temp_c > 0,
+                        wifi: !aw.wifi.is_empty(),
                         detail: ui,
                     };
                     let snap = sampler.tick(&want);
                     *lock(&st.snap) = snap.clone();
+                    on_battery = snap.battery.as_ref().is_some_and(|b| !b.plugged);
                     let view = lock(&st.ping).view();
-                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
-                    refresh(&a, &st, &cfg, snap.clone(), view.clone(), ctx);
-                    awake_tick(&a, &st, &cfg, &snap);
+                    awake_tick(&a, &st, &cfg, &snap, timer.is_some());
 
                     let now = history::unix_now();
                     let event = {
@@ -414,7 +479,9 @@ fn spawn_sampler(app: AppHandle) {
                     if cfg.dns_auto_revert {
                         dns_revert(&st, &prev_captive, &view.captive.state);
                     }
-                    prev_captive = view.captive.state.clone();
+                    prev_captive.clone_from(&view.captive.state);
+                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
+                    refresh(&a, &st, &cfg, snap, view, ctx);
                 }
                 match st.trim_in.load(Relaxed) {
                     0 => {}
@@ -424,7 +491,8 @@ fn spawn_sampler(app: AppHandle) {
                     }
                     k => st.trim_in.store(k - 1, Relaxed),
                 }
-                thread::park_timeout(Duration::from_secs(if ui || timer.is_some() { 1 } else { cfg.bar_interval_s as u64 }));
+                let every = if on_battery { cfg.bar_interval_s.max(cfg.battery_interval_s) } else { cfg.bar_interval_s };
+                thread::park_timeout(Duration::from_secs(if ui || timer.is_some() { 1 } else { u64::from(every) }));
             }
         })
         .expect("spawn sampler");
@@ -461,6 +529,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
             &MenuItem::with_id(app, "awake_480", "8 hours", true, None::<&str>)?,
         ],
     )?;
+    let lid = CheckMenuItem::with_id(app, "lid", "Keep awake with lid closed", true, cfg.awake.lid, None::<&str>)?;
     let timer = Submenu::with_items(
         app,
         "Timer",
@@ -489,15 +558,16 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     if let Some((h, r)) = &hide_items {
         items.extend([h as &dyn IsMenuItem<Wry>, r]);
     }
-    items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &timer, &pause, &s3, &quit]);
+    items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &lid, &timer, &pause, &s3, &quit]);
     let menu = Menu::with_items(app, &items)?;
-    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake })
+    Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake, lid })
 }
 
 fn toggle_pause(app: &AppHandle) -> bool {
     let st = app.state::<AppState>();
     let paused = {
-        let mut c = lock(&st.cfg);
+        let mut g = lock(&st.cfg);
+        let c = Arc::make_mut(&mut g);
         c.paused = !c.paused;
         let _ = c.save(&st.cfg_path);
         c.paused
@@ -520,6 +590,7 @@ fn on_menu(app: &AppHandle, id: &str) {
         "hide" => hide_toggle(app),
         "reveal_all" => hide_reveal_all(app),
         "awake" => awake_set(app, !awake_on(&st)),
+        "lid" => lid_toggle(app),
         id if id.starts_with("awake_") => {
             if let Ok(m) = id[6..].parse::<u64>() {
                 awake_start(app, (m > 0).then_some(m * 60), false);
@@ -620,7 +691,8 @@ pub fn hide_toggle(app: &AppHandle) {
     let enabled = lock(&st.cfg).hide.enabled;
     if !enabled {
         {
-            let mut c = lock(&st.cfg);
+            let mut g = lock(&st.cfg);
+            let c = Arc::make_mut(&mut g);
             c.hide.enabled = true;
             let _ = c.save(&st.cfg_path);
         }
@@ -724,7 +796,7 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     let mut new = settings;
     new.sanitize();
     new.save(&st.cfg_path).map_err(|e| e.to_string())?;
-    let old = std::mem::replace(&mut *lock(&st.cfg), new.clone());
+    let old = std::mem::replace(&mut *lock(&st.cfg), Arc::new(new.clone()));
     let ping_changed = old.ping_hosts != new.ping_hosts
         || old.ping_interval_s != new.ping_interval_s
         || old.loss_window != new.loss_window
@@ -769,6 +841,10 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     }
     if let Some(m) = st.menu.get() {
         let _ = m.pause.set_checked(new.paused);
+        let _ = m.lid.set_checked(new.awake.lid);
+    }
+    if new.awake.lid && !old.awake.lid && awake_on(st) {
+        lid_attach(st);
     }
     st.wake();
     Ok(new)
@@ -786,8 +862,9 @@ fn bool_arg(args: &Value, key: &str) -> Result<bool, String> {
     args.get(key).and_then(Value::as_bool).ok_or_else(|| format!("missing argument `{key}`"))
 }
 
+/// `status`, not `spawn`: `open` returns at once, and a child nobody waits for stays a zombie.
 fn open_with_system(arg: &str) -> Result<Value, String> {
-    std::process::Command::new("/usr/bin/open").arg(arg).spawn().map(|_| Value::Null).map_err(|e| e.to_string())
+    std::process::Command::new("/usr/bin/open").arg(arg).status().map(|_| Value::Null).map_err(|e| e.to_string())
 }
 
 fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
@@ -995,8 +1072,9 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             }
             let mode = parse_mode(str_arg(&args, "mode")?)?;
             {
-                let mut c = lock(&st.cfg);
-                if mode == hide::Mode::Hidden && !c.hide.enabled {
+                let mut g = lock(&st.cfg);
+                if mode == hide::Mode::Hidden && !g.hide.enabled {
+                    let c = Arc::make_mut(&mut g);
                     c.hide.enabled = true;
                     let _ = c.save(&st.cfg_path);
                 }
@@ -1031,13 +1109,8 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             }
         }
         "power_action" => {
-            let arg = match str_arg(&args, "action")? {
-                "display" => "displaysleepnow",
-                "sleep" => "sleepnow",
-                other => return Err(format!("unknown power action `{other}`")),
-            };
-            std::process::Command::new("/usr/bin/pmset").arg(arg).spawn().map_err(|e| e.to_string())?;
-            to_json(arg)
+            let action = str_arg(&args, "action")?.to_string();
+            to_json(blocking(move || tools::power_now(&action)).await??)
         }
         "awake_start" => {
             let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(1440);
@@ -1118,7 +1191,7 @@ pub fn run() {
             let shared = Arc::new(Mutex::new(ping::Shared::default()));
             let tasks = ping::start(&shared, &cfg);
             app.manage(AppState {
-                cfg: Mutex::new(cfg.clone()),
+                cfg: Mutex::new(Arc::new(cfg.clone())),
                 cfg_path,
                 snap: Mutex::new(Arc::new(stats::Snapshot::default())),
                 ping: shared,
@@ -1196,7 +1269,7 @@ pub fn run() {
                 ui::welcome(&handle);
             }
             if cfg.awake.start_at_launch {
-                awake_start(&handle, None, false);
+                awake_set(&handle, true);
             }
             // `--show` opens the settings window right away (handy for CLI launches).
             if std::env::args().any(|a| a == "--show") {
