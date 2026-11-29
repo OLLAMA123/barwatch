@@ -55,7 +55,7 @@ struct MenuParts {
 }
 
 pub struct AppState {
-    cfg: Mutex<Settings>,
+    pub cfg: Mutex<Settings>,
     cfg_path: PathBuf,
     data_dir: PathBuf,
     snap: Mutex<Arc<stats::Snapshot>>,
@@ -76,6 +76,7 @@ pub struct AppState {
     hover_gen: AtomicU64,
     timer: Mutex<Option<(Instant, u64)>>,
     awake: Mutex<Option<Child>>,
+    awake_rt: Mutex<AwakeRt>,
     alerts: Mutex<alerts::Engine>,
     outages: Mutex<history::Outages>,
     dns_applied: Mutex<Option<String>>,
@@ -191,23 +192,146 @@ fn awake_on(st: &AppState) -> bool {
     a.is_some()
 }
 
-fn awake_set(app: &AppHandle, on: bool) {
+/// Bookkeeping for keep-awake sessions.
+#[derive(Default)]
+struct AwakeRt {
+    active: bool,
+    by_trigger: bool,
+    /// Triggers stay quiet after a manual stop or the low-battery limit, until their condition clears.
+    blocked: bool,
+    end: Option<Instant>,
+    started: Option<Instant>,
+    sessions: u32,
+    total_secs: u64,
+}
+
+fn span(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s.div_ceil(60)),
+        s if s % 3600 == 0 => format!("{} h", s / 3600),
+        s => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// Seconds left of a timed session.
+fn awake_left(st: &AppState) -> Option<u64> {
+    if !awake_on(st) {
+        return None;
+    }
+    let end = lock(&st.awake_rt).end?;
+    Some(end.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64)
+}
+
+fn sync_awake_menu(st: &AppState) {
+    if let Some(m) = st.menu.get() {
+        let _ = m.awake.set_checked(awake_on(st));
+    }
+}
+
+fn awake_kill(st: &AppState) {
+    if let Some(mut c) = lock(&st.awake).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Starts (or restarts) a session: `secs` of `None` runs until stopped.
+fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
     let st = app.state::<AppState>();
+    let cfg = lock(&st.cfg).awake.clone();
+    awake_kill(&st);
+    *lock(&st.awake) = tools::keep_awake(cfg.display, secs).ok();
+    let on = awake_on(&st);
     {
-        let mut a = lock(&st.awake);
-        match (on, a.is_some()) {
-            (true, false) => *a = tools::keep_awake().ok(),
-            (false, true) => {
-                if let Some(mut c) = a.take() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-            _ => {}
+        let mut rt = lock(&st.awake_rt);
+        if on && !rt.active {
+            rt.sessions += 1;
+            rt.started = Some(Instant::now());
+        }
+        rt.active = on;
+        rt.by_trigger = on && by_trigger;
+        rt.end = secs.filter(|_| on).map(|s| Instant::now() + Duration::from_secs(s));
+        if !by_trigger {
+            rt.blocked = false;
         }
     }
-    if let Some(m) = st.menu.get() {
-        let _ = m.awake.set_checked(awake_on(&st));
+    if on && cfg.notify {
+        alerts::notify("Keeping your Mac awake", &secs.map_or("Until you stop it.".to_string(), |s| format!("For {}.", span(s))));
+    }
+    sync_awake_menu(&st);
+    st.wake();
+}
+
+/// Bookkeeping when a session is over, however it ended.
+fn awake_finish(st: &AppState, why: &str) {
+    let notify = lock(&st.cfg).awake.notify;
+    {
+        let mut rt = lock(&st.awake_rt);
+        if !rt.active {
+            return;
+        }
+        rt.active = false;
+        rt.by_trigger = false;
+        rt.end = None;
+        if let Some(t) = rt.started.take() {
+            rt.total_secs += t.elapsed().as_secs();
+        }
+    }
+    if notify {
+        alerts::notify("Awake session ended", why);
+    }
+    sync_awake_menu(st);
+    st.wake();
+}
+
+fn awake_stop(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    awake_kill(&st);
+    let by_trigger = lock(&st.awake_rt).by_trigger;
+    if by_trigger {
+        lock(&st.awake_rt).blocked = true;
+    }
+    awake_finish(&st, "You stopped it.");
+}
+
+fn awake_set(app: &AppHandle, on: bool) {
+    if on {
+        awake_start(app, None, false);
+    } else {
+        awake_stop(app);
+    }
+}
+
+/// Once per sampler tick: sessions that ran out, the low-battery limit and the triggers.
+fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snapshot) {
+    let a = &cfg.awake;
+    if lock(&st.awake_rt).active && !awake_on(st) {
+        awake_finish(st, "The time is up.");
+    }
+    let batt = snap.battery.as_ref();
+    if a.low_battery > 0 && awake_on(st) && batt.is_some_and(|b| !b.plugged && b.percent <= a.low_battery as f32) {
+        awake_kill(st);
+        lock(&st.awake_rt).blocked = true;
+        awake_finish(st, "The battery is low.");
+    }
+    let want = a.on_power && batt.is_some_and(|b| b.plugged)
+        || a.battery_above > 0 && batt.is_some_and(|b| b.percent >= a.battery_above as f32)
+        || a.cpu_above > 0 && snap.cpu >= a.cpu_above as f32
+        || snap.wifi.as_ref().and_then(|w| w.ssid.as_deref()).is_some_and(|s| a.wifi.iter().any(|n| n == s))
+        || a.apps.iter().any(|n| tools::process_running(n));
+    let (blocked, by_trigger) = {
+        let mut rt = lock(&st.awake_rt);
+        if !want || batt.is_some_and(|b| b.plugged) {
+            rt.blocked = false;
+        }
+        (rt.blocked, rt.by_trigger)
+    };
+    let on = awake_on(st);
+    if want && !on && !blocked {
+        awake_start(app, None, true);
+    } else if !want && on && by_trigger {
+        awake_kill(st);
+        awake_finish(st, "The trigger ended.");
     }
 }
 
@@ -259,12 +383,19 @@ fn spawn_sampler(app: AppHandle) {
                     let _ = a.run_on_main_thread(move || bar::mark_paused(&mut lock(&a2.state::<AppState>().bar)));
                 } else {
                     let has = |m: &str| cfg.bar.iter().any(|b| b == m);
-                    let want = stats::Want { gpu: has("gpu"), battery: has("batt"), temps: has("temp"), detail: ui };
+                    let aw = &cfg.awake;
+                    let want = stats::Want {
+                        gpu: has("gpu"),
+                        battery: has("batt") || aw.low_battery > 0 || aw.on_power || aw.battery_above > 0,
+                        temps: has("temp"),
+                        detail: ui,
+                    };
                     let snap = sampler.tick(&want);
                     *lock(&st.snap) = snap.clone();
                     let view = lock(&st.ping).view();
                     let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
                     refresh(&a, &st, &cfg, snap.clone(), view.clone(), ctx);
+                    awake_tick(&a, &st, &cfg, &snap);
 
                     let now = history::unix_now();
                     let event = {
@@ -317,6 +448,19 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let pause = CheckMenuItem::with_id(app, "pause", "Pause monitoring", true, cfg.paused, None::<&str>)?;
     let awake = CheckMenuItem::with_id(app, "awake", "Keep Mac awake", true, false, None::<&str>)?;
+    let awake_for = Submenu::with_items(
+        app,
+        "Keep awake for",
+        true,
+        &[
+            &MenuItem::with_id(app, "awake_15", "15 minutes", true, None::<&str>)?,
+            &MenuItem::with_id(app, "awake_30", "30 minutes", true, None::<&str>)?,
+            &MenuItem::with_id(app, "awake_60", "1 hour", true, None::<&str>)?,
+            &MenuItem::with_id(app, "awake_120", "2 hours", true, None::<&str>)?,
+            &MenuItem::with_id(app, "awake_240", "4 hours", true, None::<&str>)?,
+            &MenuItem::with_id(app, "awake_480", "8 hours", true, None::<&str>)?,
+        ],
+    )?;
     let timer = Submenu::with_items(
         app,
         "Timer",
@@ -345,7 +489,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     if let Some((h, r)) = &hide_items {
         items.extend([h as &dyn IsMenuItem<Wry>, r]);
     }
-    items.extend([&awake as &dyn IsMenuItem<Wry>, &timer, &pause, &s3, &quit]);
+    items.extend([&awake as &dyn IsMenuItem<Wry>, &awake_for, &timer, &pause, &s3, &quit]);
     let menu = Menu::with_items(app, &items)?;
     Ok(MenuParts { menu, rows: Mutex::new(rows), pause, hide: hide_items.map(|(h, _)| h), awake })
 }
@@ -376,6 +520,11 @@ fn on_menu(app: &AppHandle, id: &str) {
         "hide" => hide_toggle(app),
         "reveal_all" => hide_reveal_all(app),
         "awake" => awake_set(app, !awake_on(&st)),
+        id if id.starts_with("awake_") => {
+            if let Ok(m) = id[6..].parse::<u64>() {
+                awake_start(app, (m > 0).then_some(m * 60), false);
+            }
+        }
         "timer5" => timer_start(app, 300),
         "timer10" => timer_start(app, 600),
         "timer25" => timer_start(app, 1500),
@@ -547,6 +696,12 @@ struct Dash {
     paused: bool,
     version: &'static str,
     awake: bool,
+    /// Seconds left of a timed session.
+    awake_left: Option<u64>,
+    /// Started by a trigger rather than by hand.
+    awake_trigger: bool,
+    /// (sessions, seconds awake in total) since Barwatch started.
+    awake_stats: (u32, u64),
     timer: Option<(u64, u64)>,
     outages: Vec<history::Outage>,
     hide: hide::Mode,
@@ -727,14 +882,14 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
                 toggle_pause(app);
             }
         }
-        "awake" => awake_set(
-            app,
-            match arg {
-                "off" => false,
-                "toggle" => !awake_on(&st),
-                _ => true,
+        "awake" => match arg {
+            "off" => awake_set(app, false),
+            "toggle" => awake_set(app, !awake_on(&st)),
+            a => match a.parse::<u64>() {
+                Ok(m) if (1..=1440).contains(&m) => awake_start(app, Some(m * 60), false),
+                _ => awake_set(app, true),
             },
-        ),
+        },
         "timer" => match arg.parse::<u64>() {
             Ok(min) if (1..=1440).contains(&min) => timer_start(app, min * 60),
             _ => timer_stop(&st),
@@ -748,6 +903,7 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
         "hide_supported": hide::supported(),
         "paused": lock(&st.cfg).paused,
         "awake": awake_on(&st),
+        "awake_left": awake_left(&st),
         "timer_left": timer_left(&st).map(|t| t.0),
     }))
 }
@@ -760,12 +916,20 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         "dash" => {
             debug("dash");
             let outages: Vec<history::Outage> = lock(&st.outages).log.iter().rev().take(5).cloned().collect();
+            let (awake_trigger, awake_stats) = {
+                let rt = lock(&st.awake_rt);
+                let running = rt.started.filter(|_| rt.active).map_or(0, |t| t.elapsed().as_secs());
+                (rt.by_trigger, (rt.sessions, rt.total_secs + running))
+            };
             to_json(Dash {
                 snap: lock(&st.snap).clone(),
                 ping: lock(&st.ping).view(),
                 paused: lock(&st.cfg).paused,
                 version: env!("CARGO_PKG_VERSION"),
                 awake: awake_on(&st),
+                awake_left: awake_left(&st),
+                awake_trigger,
+                awake_stats,
                 timer: timer_left(&st),
                 outages,
                 hide: hide::mode(),
@@ -854,6 +1018,32 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             Box::pin(dispatch(app, "hide_mode", json!({ "mode": mode }))).await
         }
         "running_apps" => to_json(hide::running_apps()),
+        "proc_quit" => {
+            let pid = args.get("pid").and_then(Value::as_i64).ok_or("missing pid")?;
+            if pid <= 1 || pid == i64::from(std::process::id()) {
+                return Err("refusing to quit that process".into());
+            }
+            // SAFETY: a plain SIGTERM; the kernel refuses processes this user does not own.
+            if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 {
+                to_json("asked to quit")
+            } else {
+                Err(std::io::Error::last_os_error().to_string())
+            }
+        }
+        "power_action" => {
+            let arg = match str_arg(&args, "action")? {
+                "display" => "displaysleepnow",
+                "sleep" => "sleepnow",
+                other => return Err(format!("unknown power action `{other}`")),
+            };
+            std::process::Command::new("/usr/bin/pmset").arg(arg).spawn().map_err(|e| e.to_string())?;
+            to_json(arg)
+        }
+        "awake_start" => {
+            let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(1440);
+            awake_start(app, (m > 0).then_some(m * 60), false);
+            to_json(awake_on(&st))
+        }
         "awake_set" => {
             awake_set(app, bool_arg(&args, "on")?);
             to_json(awake_on(&st))
@@ -947,6 +1137,7 @@ pub fn run() {
                 hover_gen: AtomicU64::new(0),
                 timer: Mutex::new(None),
                 awake: Mutex::new(None),
+                awake_rt: Mutex::new(AwakeRt::default()),
                 alerts: Mutex::new(alerts::Engine::default()),
                 outages: Mutex::new(history::Outages::load(&data_dir.join("outages.json"))),
                 dns_applied: Mutex::new(None),
@@ -1003,6 +1194,9 @@ pub fn run() {
             if first_run && std::env::var_os("BARWATCH_NO_WELCOME").is_none() {
                 let _ = cfg.save(&st.cfg_path);
                 ui::welcome(&handle);
+            }
+            if cfg.awake.start_at_launch {
+                awake_start(&handle, None, false);
             }
             // `--show` opens the settings window right away (handy for CLI launches).
             if std::env::args().any(|a| a == "--show") {

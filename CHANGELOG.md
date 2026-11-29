@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **Liquid Glass**: the dashboard is a translucent rounded panel over real Liquid Glass (macOS 26+), with a frosted blur or solid fallback (Settings › General › Dashboard material); glass capsule tab bar and dock, glass cards and switches. Simple Apple-style colours: system accent, monochrome icons, no logos or gradients.
+- **Keep awake** (Amphetamine feature set): timed or open-ended sessions (menu, dashboard, `barwatch awake 30`, `barwatch://awake?minutes=30`), display-sleep option, notifications, start at launch, end on low battery, triggers (power adapter, battery level, CPU, running apps, Wi-Fi networks), countdown and session stats.
+- **New**: click a menu bar item to open its card; `⌘1`–`⌘4`, `⌘,`, `Esc` in the dashboard; quit a process from the Processes tab; Sleep display / Sleep Mac; °C / °F; bits / bytes; speed test history; click-to-copy addresses.
+- Fixes: dashboard waits for its first frame before showing; first-run welcome; release pipeline builds a styled universal DMG.
+
 ## 0.2.0
 
 - **Menu bar**: new compact widgets (fixed width, template images) with rings, capsules, bar and line graphs, drawn natively instead of wide image items.

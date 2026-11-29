@@ -43,7 +43,7 @@ Usage: barwatch [COMMAND]
   reveal-all          reveal everything, including Always Hidden
   open | settings     open the dashboard or the settings window
   pause | resume      stop or restart monitoring
-  awake [on|off]      keep the Mac awake (toggle without argument)
+  awake [on|off|min]  keep the Mac awake, for <min> minutes or until stopped
   timer <minutes>     start a timer; `timer stop` cancels it
   status              print the current state as JSON
   quit                quit the menu bar app
@@ -98,7 +98,9 @@ fn main() {
         Some("--ui") => {
             let kind = args.get(2).map_or("popover", String::as_str);
             let anchor = args.iter().position(|a| a == "--anchor").and_then(|j| args.get(j + 1)).and_then(|s| ui::parse_anchor(s));
-            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"));
+            let focus = args.iter().position(|a| a == "--focus").and_then(|j| args.get(j + 1)).map(String::as_str);
+            let material = args.iter().position(|a| a == "--material").and_then(|j| args.get(j + 1)).map_or("glass", String::as_str);
+            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material);
         }
         Some("--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("barwatch {}", env!("CARGO_PKG_VERSION")),

@@ -248,13 +248,25 @@ pub fn check_update(current: &str) -> Result<Update, String> {
 
 /// Prevents idle and display sleep for as long as the returned child lives. `-w` makes
 /// `caffeinate` exit on its own when this process does.
-pub fn keep_awake() -> std::io::Result<Child> {
-    Command::new("/usr/bin/caffeinate")
-        .args(["-di", "-w", &std::process::id().to_string()])
+/// `caffeinate` held for as long as this process lives, or `secs` seconds. `display` also keeps the screen on.
+pub fn keep_awake(display: bool, secs: Option<u64>) -> std::io::Result<Child> {
+    let mut c = Command::new("/usr/bin/caffeinate");
+    c.arg(if display { "-di" } else { "-i" }).args(["-w", &std::process::id().to_string()]);
+    if let Some(s) = secs {
+        c.args(["-t", &s.to_string()]);
+    }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+/// Whether a process with this exact name (any case) is running.
+pub fn process_running(name: &str) -> bool {
+    Command::new("/usr/bin/pgrep")
+        .args(["-ix", "--", name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]

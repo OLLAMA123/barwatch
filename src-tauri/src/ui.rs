@@ -25,15 +25,20 @@ pub fn parse_anchor(s: &str) -> Option<[f64; 4]> {
 /// Opens the dashboard (`popover`) or the settings window. The dashboard toggles; opening
 /// settings again restarts it, which brings it to the front.
 pub fn open(app: &AppHandle, kind: &'static str, anchor: Option<Rect>) {
-    open_with(app, kind, anchor, false);
+    open_with(app, kind, anchor, false, None);
 }
 
 /// First launch: the settings window with a short welcome on top.
 pub fn welcome(app: &AppHandle) {
-    open_with(app, "settings", None, true);
+    open_with(app, "settings", None, true, None);
 }
 
-fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome: bool) {
+/// A click on a menu bar item: the dashboard opens on that module's card.
+pub fn open_at(app: &AppHandle, anchor: Rect, module: &str) {
+    open_with(app, "popover", Some(anchor), false, Some(module));
+}
+
+fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome: bool, focus: Option<&str>) {
     let st = app.state::<AppState>();
     let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
     if let Some(pid) = lock(slot).take() {
@@ -51,6 +56,12 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
     cmd.arg("--ui").arg(kind).env("BARWATCH_SOCK", rpc::socket_path()).stdin(Stdio::null()).stdout(Stdio::null());
     if welcome {
         cmd.arg("--welcome");
+    }
+    if let Some(f) = focus {
+        cmd.arg("--focus").arg(f);
+    }
+    if kind == "popover" {
+        cmd.arg("--material").arg(lock(&st.cfg).material.clone());
     }
     if let Some(r) = anchor.or_else(|| bar::anchor(&lock(&st.bar))) {
         let (p, s): (PhysicalPosition<f64>, tauri::PhysicalSize<f64>) = (r.position.to_physical(1.0), r.size.to_physical(1.0));
@@ -117,8 +128,6 @@ fn popover_ready(w: tauri::WebviewWindow) {
     if w.is_visible().unwrap_or(true) {
         return;
     }
-    #[cfg(target_os = "macos")]
-    round_corners(&w, 14.0);
     let _ = w.show();
     let _ = w.set_focus();
     #[cfg(target_os = "macos")]
@@ -133,34 +142,89 @@ fn popover_ready(w: tauri::WebviewWindow) {
     }
 }
 
-/// Rounded, borderless, shadowed panel with public AppKit calls only: a clear window whose
-/// layer-backed content view clips the web view to a rounded rectangle.
+/// Corner radius of the dashboard panel; the page's `.app` uses the same value.
+const POP_RADIUS: f64 = 26.0;
+
+/// What really goes behind the page: `glass` (Liquid Glass, macOS 26+), `frosted` (blurred
+/// vibrancy) or `solid` (the page paints its own panel).
+fn effective_material(requested: &str) -> &'static str {
+    match requested {
+        "solid" => "solid",
+        "frosted" => "frosted",
+        _ if glass_available() => "glass",
+        _ => "frosted",
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn round_corners(w: &tauri::WebviewWindow, radius: f64) {
+fn glass_available() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn glass_available() -> bool {
+    false
+}
+
+/// Makes the window clear and puts the native material behind the transparent web view. Returns
+/// what ended up in place; every dynamic call is guarded, and any failure falls back to `solid`,
+/// where the page draws its own opaque, rounded panel on the clear window.
+#[cfg(target_os = "macos")]
+fn apply_material(w: &tauri::WebviewWindow, material: &'static str, radius: f64) -> &'static str {
     use objc2::{
         class, msg_send,
-        runtime::{AnyObject, Bool},
+        runtime::{AnyClass, AnyObject, Bool},
+        sel,
     };
-    let Ok(ptr) = w.ns_window() else { return };
-    // SAFETY: `ptr` is this process's live NSWindow and we are on the main thread (a sync
-    // command); every message is a documented NSWindow / NSView / CALayer setter or getter.
+    use objc2_foundation::NSRect;
+    let Ok(ptr) = w.ns_window() else { return "solid" };
+    // SAFETY: `ptr` is this process's live NSWindow and we run on the main thread (the setup
+    // closure); every message is a documented AppKit setter or getter, and the NSGlassEffectView
+    // calls are only made after the class and the selector were found.
     unsafe {
         let win = ptr.cast::<AnyObject>();
         let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
         let _: () = msg_send![win, setOpaque: Bool::NO];
         let _: () = msg_send![win, setBackgroundColor: clear];
         let _: () = msg_send![win, setHasShadow: Bool::YES];
-        let view: *mut AnyObject = msg_send![win, contentView];
-        if view.is_null() {
-            return;
-        }
-        let _: () = msg_send![view, setWantsLayer: Bool::YES];
-        let layer: *mut AnyObject = msg_send![view, layer];
-        if !layer.is_null() {
-            let _: () = msg_send![layer, setCornerRadius: radius];
-            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+        if material == "glass" {
+            let view: *mut AnyObject = msg_send![win, contentView];
+            if let (false, Some(cls)) = (view.is_null(), AnyClass::get(c"NSGlassEffectView")) {
+                let bounds: NSRect = msg_send![view, bounds];
+                let alloc: *mut AnyObject = msg_send![cls, alloc];
+                // Never released: the view lives as long as the window, which lives as long as this process.
+                let glass: *mut AnyObject = msg_send![alloc, initWithFrame: bounds];
+                if !glass.is_null() {
+                    let has: Bool = msg_send![glass, respondsToSelector: sel!(setCornerRadius:)];
+                    if has.as_bool() {
+                        let _: () = msg_send![glass, setCornerRadius: radius];
+                    }
+                    let _: () = msg_send![glass, setAutoresizingMask: 18usize]; // width and height sizable
+                    let nil: *mut AnyObject = std::ptr::null_mut();
+                    let _: () = msg_send![view, addSubview: glass, positioned: -1isize, relativeTo: nil]; // NSWindowBelow: under the web view
+                    return "glass";
+                }
+            }
         }
     }
+    if material == "solid" {
+        return "solid";
+    }
+    let fx = tauri::window::EffectsBuilder::new()
+        .effect(tauri::window::Effect::Popover)
+        .state(tauri::window::EffectState::Active)
+        .radius(radius)
+        .build();
+    if w.set_effects(fx).is_ok() {
+        "frosted"
+    } else {
+        "solid"
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_material(_: &tauri::WebviewWindow, _: &'static str, _: f64) -> &'static str {
+    "solid"
 }
 
 #[cfg(target_os = "macos")]
@@ -179,7 +243,10 @@ pub fn popover_x(anchor_x: f64, anchor_w: f64, win_w: f64, mon_x: f64, mon_w: f6
     (anchor_x + anchor_w / 2.0 - win_w / 2.0).clamp(mon_x + margin, (mon_x + mon_w - win_w - margin).max(mon_x + margin))
 }
 
-pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool) {
+pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Option<&str>, material: &str) {
+    let material = effective_material(material);
+    // Module ids are short lowercase words; anything else never reaches the page script.
+    let focus = focus.filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())).map(str::to_owned);
     // Never outlive the tray process (it may be killed without a chance to clean up).
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
@@ -197,7 +264,12 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool) {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let label = if popover { "popover" } else { "settings" };
-            let script = format!("window.__VIEW='{label}';{}", if welcome { "window.__WELCOME=true;" } else { "" });
+            let script = format!(
+                "window.__VIEW='{label}';{}{}{}",
+                if welcome { "window.__WELCOME=true;" } else { "" },
+                focus.as_deref().map(|f| format!("window.__FOCUS='{f}';")).unwrap_or_default(),
+                if popover { format!("window.__MATERIAL='{material}';") } else { String::new() }
+            );
             let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())).initialization_script(&script);
             let w = if popover {
                 builder
@@ -205,6 +277,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool) {
                     .inner_size(POP_W, POP_H)
                     .resizable(false)
                     .decorations(false)
+                    .transparent(true)
                     .always_on_top(true)
                     .skip_taskbar(true)
                     .visible(false)
@@ -213,6 +286,11 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool) {
                 builder.title("Barwatch").inner_size(800.0, 600.0).min_inner_size(660.0, 460.0).center().build()?
             };
             if popover {
+                let applied = apply_material(&w, material, POP_RADIUS);
+                if applied != material {
+                    // The native material could not be set up: let the page paint its own panel.
+                    let _ = w.eval(format!("window.__MATERIAL='{applied}';document.documentElement.dataset.m='{applied}'"));
+                }
                 if let Some(a) = anchor {
                     let scale = w.scale_factor().unwrap_or(1.0);
                     let (mx, mw) = w

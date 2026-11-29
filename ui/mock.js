@@ -6,6 +6,7 @@
   const h = location.hash.slice(6);
   window.__VIEW = h === "settings" || h === "welcome" ? "settings" : "popover";
   if (h === "welcome") window.__WELCOME = true;
+  if (h.startsWith("focus-")) window.__FOCUS = h.slice(6);
   if (["net", "proc", "tools"].includes(h)) window.__TAB = h;
   let t = 0, cpu = 22, down = 4e5, up = 6e4;
   const H = { cpu: [], mem: [], gpu: [], down: [], up: [], p1: [], p2: [] };
@@ -25,12 +26,12 @@
   const GB = 1073741824;
   let settings = { bar: ["cpu", "mem", "ping"], bar_mode: "items", bar_labels: true, bar_interval_s: 2, widgets: { cpu: "line" }, ping_hosts: ["1.1.1.1", "8.8.8.8"], ping_interval_s: 2,
     ping_warn_ms: 200, loss_window: 50, loss_mode: "passive", active_interval_s: 30, active_burst: 5, dns_probe: true, captive_check: true, dns_auto_revert: false, public_ip: false,
-    paused: false, dock_icon: false, clocks: ["America/New_York", "Europe/Berlin", "Asia/Tokyo"],
+    paused: false, dock_icon: false, material: "glass", awake: { display: true, notify: true, start_at_launch: false, low_battery: 15, on_power: false, apps: ["Xcode"], wifi: [], battery_above: 0, cpu_above: 0 }, clocks: ["America/New_York", "Europe/Berlin", "Asia/Tokyo"],
     alerts: { enabled: false, cpu_pct: 90, cpu_secs: 30, mem_critical: true, disk_free_pct: 10, battery_low: 20, battery_full: false, temp_c: 95, ping_ms: 0, loss_pct: 20, outage: true, captive: true, cooldown_min: 10 },
     hide: { enabled: false, auto_rehide_s: 10, visible: ["com.apple.Safari"], always_hidden: ["com.spotify.client"], system_items: [0, 1, 2, 3, 4, 5, 6, 7, 8], hover: false, hover_delay_ms: 300, click_away: true, chevron: true, chevron_style: "chevron" } };
   let awake = false, timer = null, hideMode = "all";
   const api = {
-    dash: () => ({ version: "0.2.0", paused: false, awake, timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
+    dash: () => ({ version: "0.3.0", paused: false, awake, awake_left: awake ? 1500 : null, awake_trigger: false, awake_stats: [2, 5400], timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
       outages: [{ start: Math.floor(Date.now() / 1000) - 7200, end: Math.floor(Date.now() / 1000) - 7100 }, { start: Math.floor(Date.now() / 1000) - 86400, end: Math.floor(Date.now() / 1000) - 86400 + 45 }],
       snap: {
       host: "MacBook-Pro", os: "macOS 27.2.1", uptime: 191000, cpu: H.cpu.at(-1), cpu_user: H.cpu.at(-1) * 0.7, cpu_system: H.cpu.at(-1) * 0.3, cpu_idle: 100 - H.cpu.at(-1),
@@ -62,7 +63,7 @@
     hide_status: () => ({ supported: true, active: false, mode: hideMode, backend: "assessment", note: "Experimental: hides the menu bar items of apps you do not keep visible. Uses a private macOS 27 API (same approach as Dimble)." }),
     hide_mode: ({ mode }) => { hideMode = mode; return { supported: true, active: mode !== "all", mode, backend: "assessment", note: "" }; },
     running_apps: () => [{ id: "com.apple.systemuiserver", name: "System extras (Siri, Time Machine, VPN…)" }, { id: "com.apple.Safari", name: "Safari" }, { id: "com.tailscale.ipn.macos", name: "Tailscale" }, { id: "com.spotify.client", name: "Spotify" }],
-    awake_set: ({ on }) => (awake = on), timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
+    awake_set: ({ on }) => (awake = on), awake_start: () => (awake = true), timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
     icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Barwatch 0.2.0\nmacOS 27.2.1",
     autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
   };

@@ -8,6 +8,64 @@ pub const MODULES: [&str; 11] = ["cpu", "mem", "gpu", "disk", "net", "batt", "pi
 /// Widget styles a module can be drawn with. `auto` picks the module's default.
 pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
+/// Dashboard backdrop: real Liquid Glass (macOS 26+), classic blur, or opaque.
+pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
+
+/// Keep-awake sessions: options, limits and triggers (a session runs while any trigger is true).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AwakeSettings {
+    /// Also keep the display on; off lets the screen sleep while the Mac stays awake.
+    pub display: bool,
+    /// Notification when a session starts or ends.
+    pub notify: bool,
+    /// Begin an open-ended session when Barwatch starts.
+    pub start_at_launch: bool,
+    /// End the session on battery at or below this percent; 0 = never.
+    pub low_battery: u32,
+    /// Trigger: while on the power adapter.
+    pub on_power: bool,
+    /// Trigger: while any of these processes run (for example `Xcode`).
+    pub apps: Vec<String>,
+    /// Trigger: while connected to one of these Wi-Fi networks.
+    pub wifi: Vec<String>,
+    /// Trigger: while the battery is at or above this percent; 0 = off.
+    pub battery_above: u32,
+    /// Trigger: while the CPU is at or above this percent; 0 = off.
+    pub cpu_above: u32,
+}
+
+impl Default for AwakeSettings {
+    fn default() -> Self {
+        Self {
+            display: true,
+            notify: true,
+            start_at_launch: false,
+            low_battery: 0,
+            on_power: false,
+            apps: vec![],
+            wifi: vec![],
+            battery_above: 0,
+            cpu_above: 0,
+        }
+    }
+}
+
+impl AwakeSettings {
+    pub fn sanitize(&mut self) {
+        self.low_battery = self.low_battery.min(90);
+        self.battery_above = self.battery_above.min(100);
+        self.cpu_above = self.cpu_above.min(100);
+        for list in [&mut self.apps, &mut self.wifi] {
+            for s in list.iter_mut() {
+                *s = s.trim().chars().take(60).collect();
+            }
+            list.retain(|s| !s.is_empty());
+            dedupe(list);
+            list.truncate(10);
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -116,6 +174,9 @@ pub struct Settings {
     pub paused: bool,
     /// Show a Dock icon (off by default, like Stats).
     pub dock_icon: bool,
+    /// One of `MATERIALS`; read when the dashboard opens.
+    pub material: String,
+    pub awake: AwakeSettings,
     /// Extra IANA time zones shown in the dashboard, e.g. `Europe/Berlin`.
     pub clocks: Vec<String>,
     pub alerts: AlertSettings,
@@ -143,6 +204,8 @@ impl Default for Settings {
             public_ip: false,
             paused: false,
             dock_icon: false,
+            material: "glass".into(),
+            awake: AwakeSettings::default(),
             clocks: vec![],
             alerts: AlertSettings::default(),
             hide: HideSettings::default(),
@@ -199,6 +262,10 @@ impl Settings {
         dedupe(&mut self.bar);
         if self.bar_mode != "single" {
             self.bar_mode = "items".into();
+        }
+        self.awake.sanitize();
+        if !MATERIALS.contains(&self.material.as_str()) {
+            self.material = "glass".into();
         }
         self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
         self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
@@ -274,6 +341,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn awake_settings_are_cleaned() {
+        let mut a = AwakeSettings {
+            low_battery: 500,
+            cpu_above: 250,
+            apps: vec![" Xcode ".into(), "xcode ".into(), "".into(), "Xcode".into()],
+            ..Default::default()
+        };
+        a.sanitize();
+        assert_eq!((a.low_battery, a.cpu_above), (90, 100));
+        assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
+        let mut s = Settings { material: "neon".into(), ..Default::default() };
+        s.sanitize();
+        assert_eq!(s.material, "glass");
+    }
 
     #[test]
     fn hosts_are_normalized() {

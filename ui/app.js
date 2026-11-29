@@ -25,7 +25,17 @@
   const closeWindow = () => native("close_window");
   const ok = (v) => v != null && !v.__error;
   const errText = (v) => (v && v.__error) || "Failed";
-  const rate = (b) => { let v = Math.max(0, b || 0), i = 0; while (v >= 1024 && i < 3) { v /= 1024; i++; } return (i === 0 || v >= 10 ? v.toFixed(0) : v.toFixed(1)) + ["B", "K", "M", "G"][i]; };
+  // View preferences live in web storage, shared by the dashboard and the settings window.
+  const pref = (k, d) => { try { return localStorage.getItem("bw-" + k) || d; } catch (_) { return d; } };
+  const setPref = (k, v) => { try { localStorage.setItem("bw-" + k, v); } catch (_) { /* private mode */ } };
+  const bits = pref("units", "bytes") === "bits", fahrenheit = pref("temp", "c") === "f";
+  const tmp = (c, d = 0) => (fahrenheit ? (c * 9) / 5 + 32 : c).toFixed(d) + " °" + (fahrenheit ? "F" : "C");
+  const rate = (b) => {
+    let v = Math.max(0, b || 0) * (bits ? 8 : 1), i = 0; const base = bits ? 1000 : 1024;
+    while (v >= base && i < 3) { v /= base; i++; }
+    return (i === 0 || v >= 10 ? v.toFixed(0) : v.toFixed(1)) + (bits ? ["b", "Kb", "Mb", "Gb"] : ["B", "K", "M", "G"])[i];
+  };
+  const toast = (t) => { const e = $("#toast"); if (!e) return; e.textContent = t; e.classList.add("on"); clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove("on"), 1300); };
   const size = (b) => { let v = Math.max(0, b || 0), i = 0; while (v >= 1024 && i < 4) { v /= 1024; i++; } return v.toFixed(i > 2 ? 1 : v >= 100 || i === 0 ? 0 : 1) + " " + ["B", "KB", "MB", "GB", "TB"][i]; };
   const gb = (b) => (b / 1073741824).toFixed(1) + " GB";
   const gbn = (b) => (b / 1073741824).toFixed(b >= 1.07e11 ? 0 : 1);
@@ -131,6 +141,7 @@
 
   function buildPopover() {
     document.body.classList.remove("solid");
+    document.documentElement.dataset.m = window.__MATERIAL || ""; // native backdrop: glass | frosted | solid
     root.innerHTML = `<div class="app">
       <header class="hd"><img class="logo" src="logo.png" alt=""><div class="ttl"><b>Barwatch</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
       <nav class="seg" id="tabs" role="tablist"><i class="thumb"></i>
@@ -139,13 +150,15 @@
         <button role="tab" data-t="proc">${icon("list")}Processes</button>
         <button role="tab" data-t="tools">${icon("sliders")}Tools</button></nav>
       <main><section class="pane on" id="p-ov"></section><section class="pane" id="p-net"></section><section class="pane" id="p-proc"></section><section class="pane" id="p-tools"></section></main>
-      <footer class="ft"><button class="btn" id="b-set">${icon("gear")}Settings</button><button class="btn" id="b-pause"></button><span class="sp"></span><button class="btn" id="b-quit">${icon("power")}Quit</button></footer></div>`;
+      <footer class="ft"><button class="btn" id="b-set">${icon("gear")}Settings</button><button class="btn" id="b-pause"></button><span class="sp"></span><button class="btn" id="b-quit">${icon("power")}Quit</button></footer><div class="toast" id="toast"></div></div>`;
     $$("#tabs button").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.t)));
     $("#b-set").addEventListener("click", () => call("open_settings"));
     $("#b-quit").addEventListener("click", () => call("quit"));
     $("#b-pause").addEventListener("click", async () => { const s = await call("settings_get"); if (ok(s)) await call("settings_set", { settings: { ...s, paused: !s.paused } }); });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeWindow();
+      if (e.key === "Escape" || (e.metaKey && e.key.toLowerCase() === "w")) closeWindow();
+      if (e.metaKey && e.key >= "1" && e.key <= "4") { e.preventDefault(); selectTab(TABS[+e.key - 1]); }
+      if (e.metaKey && e.key === ",") { e.preventDefault(); call("open_settings"); }
       if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && document.activeElement && document.activeElement.closest("#tabs")) {
         const i = (TABS.indexOf(tab) + (e.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length;
         selectTab(TABS[i]); $(`#tabs button[data-t=${TABS[i]}]`).focus();
@@ -162,8 +175,11 @@
     const thumb = $("#tabs .thumb");
     if (instant) thumb.style.transition = "none";
     thumb.style.transform = `translateX(${i * 100}%)`;
+    if (!instant) { thumb.classList.remove("go"); void thumb.offsetWidth; thumb.classList.add("go"); } // the lens stretches as it slides
     if (instant) requestAnimationFrame(() => (thumb.style.transition = ""));
-    $$(".pane").forEach((p) => p.classList.toggle("on", p.id === "p-" + t));
+    $$(".pane").forEach((p) => { p.classList.remove("enter"); p.classList.toggle("on", p.id === "p-" + t); });
+    // Fade in on tab switches only: the very first show must never wait for an animation.
+    if (!instant) { const p = $("#p-" + t); void p.offsetWidth; p.classList.add("enter"); }
     clearInterval(procTimer);
     if (t === "proc") { pollProcs(); procTimer = setInterval(pollProcs, 2000); } else call("procs_stop");
     if (t === "net" && !netInit) { netInit = true; loadDns(); }
@@ -200,7 +216,20 @@
     ov.sens = card("Sensors", "temp", "--temp-a", "--temp-b", ""); ov.sens.hidden = true; ov.sens.body = el("div"); ov.sens.append(ov.sens.body);
     ov.bt = card("Bluetooth", "bt", "--net-b", "--cpu-b", ""); ov.bt.hidden = true; ov.bt.body = el("div"); ov.bt.append(ov.bt.body);
     ov.clk = card("Clocks", "clock", "--misc-a", "--misc-b", ""); ov.clk.hidden = true; ov.clk.body = el("div"); ov.clk.append(ov.clk.body);
+    // Menu bar module ids, so a click on a menu bar item can open its card.
+    Object.entries({ cpu: ov.cpu, mem: ov.mem, net: ov.net, wifi: ov.wifi, disk: ov.disk, batt: ov.batt, gpu: ov.gpu, temp: ov.sens, bt: ov.bt, clock: ov.clk }).forEach(([k, c]) => (c.dataset.m = k));
     p.append(ov.cpu, ov.mem, ov.net, ov.wifi, ov.disk, ov.batt, ov.gpu, ov.sens, ov.bt, ov.clk);
+  }
+
+  /** Opened from a menu bar item: show that module's tab and card, with a short highlight. */
+  function focusModule(m) {
+    if (!/^[a-z]+$/.test(m)) return;
+    const tab = { ping: "net", timer: "tools" }[m];
+    if (tab) { selectTab(tab, true); return; }
+    const c = $(`#p-ov [data-m=${m}]`);
+    if (!c || c.hidden) return;
+    c.scrollIntoView({ block: "start" });
+    c.classList.add("flash"); setTimeout(() => c.classList.remove("flash"), 1300);
   }
 
   const SENSOR_GROUPS = [
@@ -215,9 +244,9 @@
     SENSOR_GROUPS.forEach(([name, test, how]) => {
       const m = temps.filter((t) => test(t.label.toLowerCase()));
       m.forEach((t) => used.add(t));
-      if (m.length) { const v = how === "avg" ? m.reduce((a, t) => a + t.c, 0) / m.length : Math.max(...m.map((t) => t.c)); rows.push([name, v.toFixed(0) + " °C"]); }
+      if (m.length) { const v = how === "avg" ? m.reduce((a, t) => a + t.c, 0) / m.length : Math.max(...m.map((t) => t.c)); rows.push([name, tmp(v)]); }
     });
-    temps.filter((t) => !used.has(t)).forEach((t) => rows.push([t.label, t.c.toFixed(0) + " °C"]));
+    temps.filter((t) => !used.has(t)).forEach((t) => rows.push([t.label, tmp(t.c)]));
     return rows;
   }
 
@@ -228,7 +257,7 @@
     c.ring.set(s.cpu / 100, String(Math.round(s.cpu)), "%", "CPU");
     set(cr.split, `User ${pct(s.cpu_user)} · System ${pct(s.cpu_system)} · Idle ${pct(s.cpu_idle)}`);
     c.spark.set(s.cpu_hist, 100);
-    set(cr.load, s.load[0].toFixed(2)); cr.load.parentElement.title = "Load average 1 / 5 / 15 min: " + s.load.map((v) => v.toFixed(2)).join(" / "); set(cr.temp, s.cpu_temp != null ? s.cpu_temp.toFixed(0) + "°" : "—"); set(cr.up, s.uptime ? uptime(s.uptime) : "—");
+    set(cr.load, s.load[0].toFixed(2)); cr.load.parentElement.title = "Load average 1 / 5 / 15 min: " + s.load.map((v) => v.toFixed(2)).join(" / "); set(cr.temp, s.cpu_temp != null ? tmp(s.cpu_temp) : "—"); set(cr.up, s.uptime ? uptime(s.uptime) : "—");
     set(cr.cores, s.cores.length ? `${s.cores.length} cores` : "");
     if (s.cores.length) {
       const groups = s.ecores && s.pcores && s.ecores + s.pcores === s.cores.length ? [["Efficiency", s.cores.slice(0, s.ecores), "e"], ["Performance", s.cores.slice(s.ecores), "p"]] : [["Cores", s.cores, "e"]];
@@ -245,7 +274,7 @@
     m.ring.set(mp / 100, String(Math.round(mp)), "%", "Used");
     set(mr.tot, `${gbn(s.mem_used)} of ${gbn(s.mem_total)} GB`);
     set(mr.line, ["", "Pressure normal", "Pressure rising", "Pressure critical"][s.mem_pressure] || "");
-    const parts = [["App", s.mem_app, "--mem-a"], ["Wired", s.mem_wired, "--disk-a"], ["Compressed", s.mem_compressed, "--gpu-a"], ["Cached", s.mem_cached, "--net-a"], ["Free", s.mem_free, "--track"]];
+    const parts = [["App", s.mem_app, "--s1"], ["Wired", s.mem_wired, "--s2"], ["Compressed", s.mem_compressed, "--s3"], ["Cached", s.mem_cached, "--s4"], ["Free", s.mem_free, "--track"]];
     if (!mr.stack.children.length) { parts.forEach(([, , col]) => { const i = el("i"); i.style.background = `var(${col})`; mr.stack.append(i); }); parts.slice(0, 4).forEach(([n, , col]) => { const sp = el("span"); const dot = el("i"); dot.style.background = `var(${col})`; sp.append(dot, el("b", "", ""), document.createTextNode("")); sp.lastChild.textContent = n; mr.legend.append(sp); }); }
     [...mr.stack.children].forEach((i, k) => (i.style.width = (100 * parts[k][1]) / Math.max(1, s.mem_total) + "%"));
     [...mr.legend.children].forEach((sp, k) => { sp.children[1].textContent = gb(parts[k][1]) + " "; sp.children[1].style.fontWeight = 600; sp.children[1].style.color = "var(--fg)"; });
@@ -257,7 +286,7 @@
     // Network
     const n = ov.net, nr = n.r;
     set(nr["if"], s.ifaces.length ? `${s.ifaces[0].name} · ${s.ifaces[0].ips[0]}` : "offline");
-    const unit = (b) => { const t = rate(b); return [t.slice(0, -1), t.slice(-1) + "/s"]; };
+    const unit = (b) => { const [, v, u] = rate(b).match(/^([\d.]+)(.*)$/); return [v, u + "/s"]; };
     for (const [k, b] of [["down", s.net_down], ["up", s.net_up]]) { const [v, u] = unit(b); nr[k].replaceChildren(document.createTextNode(v), el("i", "", u)); }
     n.sd.set(s.down_hist, 0, true); n.su.set(s.up_hist, 0, true);
     nr.kv.replaceChildren(kvEl([["Today", `↓ ${size(s.today_down)}   ↑ ${size(s.today_up)}`], ["Since launch", `↓ ${size(s.session_down)}   ↑ ${size(s.session_up)}`]]));
@@ -291,19 +320,19 @@
         b.adapter_watts ? ["Charger", b.adapter_watts + " W"] : null,
         b.health != null ? ["Maximum capacity", b.health.toFixed(0) + "%"] : null,
         b.cycles != null ? ["Cycles", String(b.cycles)] : null,
-        bt ? ["Temperature", bt.c.toFixed(0) + " °C"] : b.temp_c != null ? ["Temperature", b.temp_c.toFixed(1) + " °C"] : null,
+        bt ? ["Temperature", tmp(bt.c)] : b.temp_c != null ? ["Temperature", tmp(b.temp_c, 1)] : null,
       ]));
     }
 
     // GPU
     ov.gpu.hidden = s.gpu == null;
-    if (s.gpu != null) { ov.gpu.querySelector(".ct").textContent = s.gpu_name || "GPU"; set(ov.gpu.cv, pct(s.gpu)); ov.gpu.spark.set(s.gpu_hist, 100); ov.gpu.extra.replaceChildren(...(s.gpu_temp != null ? [kvEl([["Temperature", s.gpu_temp.toFixed(0) + " °C"]])] : [])); }
+    if (s.gpu != null) { ov.gpu.querySelector(".ct").textContent = s.gpu_name || "GPU"; set(ov.gpu.cv, pct(s.gpu)); ov.gpu.spark.set(s.gpu_hist, 100); ov.gpu.extra.replaceChildren(...(s.gpu_temp != null ? [kvEl([["Temperature", tmp(s.gpu_temp)]])] : [])); }
 
     // Sensors, Bluetooth, Clocks
     ov.sens.hidden = !s.temps.length;
     if (s.temps.length) {
       const t = el("button", "link", sensorsOpen ? "Group sensors" : `Show all ${s.temps.length}`); t.addEventListener("click", () => { sensorsOpen = !sensorsOpen; updateOverview(lastDash); });
-      ov.sens.body.replaceChildren(listEl(sensorsOpen ? s.temps.map((x) => [x.label, x.c.toFixed(0) + " °C"]) : sensorRows(s.temps)), t);
+      ov.sens.body.replaceChildren(listEl(sensorsOpen ? s.temps.map((x) => [x.label, tmp(x.c)]) : sensorRows(s.temps)), t);
     }
     ov.bt.hidden = !s.bluetooth.length;
     if (s.bluetooth.length) ov.bt.body.replaceChildren(listEl(s.bluetooth.map((x) => [x.name, x.percent + "%"])));
@@ -353,7 +382,9 @@
     if (ifs.length || p.public_ip) {
       const c = card("Addresses", "net", "--misc-a", "--misc-b"), rows = ifs.map((i) => [i.name, i.ips.join(", ")]);
       if (p.public_ip) rows.unshift(["Public", p.public_ip]);
-      c.append(listEl(rows)); out.push(c);
+      const l = listEl(rows);
+      $$(".li", l).forEach((r) => { r.classList.add("copy"); r.title = "Click to copy"; r.addEventListener("click", async () => toast((await copyText(r.lastChild.textContent)) ? "Copied" : "Could not copy")); });
+      c.append(l); out.push(c);
     }
     $("#net-live").replaceChildren(...out);
   }
@@ -373,10 +404,28 @@
   }
 
   // ---- Processes tab
+  // Activity Monitor style: Quit asks twice so a stray click never ends a process.
+  let armed = null;
+  const quitBtn = (r) => {
+    const live = () => armed && armed.pid === r.pid && armed.until > Date.now();
+    const b = btn("Quit", async () => {
+      if (live()) { armed = null; const x = await call("proc_quit", { pid: r.pid }); toast(ok(x) ? `Asked ${clean(r.name)} to quit` : errText(x)); return; }
+      armed = { pid: r.pid, until: Date.now() + 3500 }; $("span", b).textContent = "Sure?"; b.classList.add("armed");
+    }, "mini danger qb");
+    if (live()) { $("span", b).textContent = "Sure?"; b.classList.add("armed"); }
+    return b;
+  };
+
   async function pollProcs() {
     const p = await call("procs");
     if (!ok(p)) return;
-    const mk = (title, ico, a, b, rows, f) => { const c = card(title, ico, a, b); c.append(rows.length ? listEl(rows.map((r) => [clean(r.name), f(r)])) : el("div", "sub", "Nothing to show")); return c; };
+    const mk = (title, ico, a, b, rows, f) => {
+      const c = card(title, ico, a, b);
+      if (!rows.length) { c.append(el("div", "sub", "Nothing to show")); return c; }
+      const l = el("div", "list");
+      rows.forEach((r) => { const li = liRow(clean(r.name), f(r)); li.title = "pid " + r.pid; li.insertBefore(quitBtn(r), li.lastChild); l.append(li); });
+      c.append(l); return c;
+    };
     const host = $("#p-proc"); let live = $("#proc-live");
     if (!live) { live = el("div"); live.id = "proc-live"; live.style.display = "contents"; host.prepend(live); }
     live.replaceChildren(
@@ -403,10 +452,23 @@
     sRow.append(btn("Run speed test", async (b) => {
       b.disabled = true; sOut.className = "msg"; sOut.textContent = "Measuring…";
       const r = await call("speed_test"); b.disabled = false;
+      if (ok(r)) { saveSpeed(r); drawSpeed(); }
       if (ok(r)) sOut.textContent = `↓ ${r.down_mbps.toFixed(0)} Mbit/s · ↑ ${r.up_mbps.toFixed(0)} Mbit/s${r.rpm ? " · " + r.rpm + " RPM" : ""}${r.rtt_ms ? " · " + r.rtt_ms.toFixed(0) + " ms idle latency" : ""}`;
       else { sOut.className = "msg err"; sOut.textContent = errText(r); }
     }, "primary", "play"));
-    speed.append(sRow, sOut);
+    const speedHist = el("div", "list");
+    const histGet = () => { try { return JSON.parse(localStorage.getItem("bw-speed") || "[]"); } catch (_) { return []; } };
+    const saveSpeed = (r) => { try { localStorage.setItem("bw-speed", JSON.stringify([{ t: Date.now(), d: r.down_mbps, u: r.up_mbps }, ...histGet()].slice(0, 8))); } catch (_) { /* private mode */ } };
+    const drawSpeed = () => {
+      const h = histGet().slice(0, 5);
+      speedHist.replaceChildren(...(h.length ? [el("div", "sub", "Recent results")] : []), ...h.map((x) => liRow(new Date(x.t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }), `↓ ${x.d.toFixed(0)} · ↑ ${x.u.toFixed(0)} Mbit/s`)));
+    };
+    drawSpeed();
+    speed.append(sRow, sOut, speedHist);
+
+    const power = card("Power", "power", "--misc-a", "--misc-b"), pRow = el("div", "pill");
+    pRow.append(btn("Sleep display", () => call("power_action", { action: "display" })), btn("Sleep Mac", () => call("power_action", { action: "sleep" })));
+    power.append(pRow);
 
     const tr = card("Traceroute", "globe", "--ping-a", "--ping-b"), trIn = el("input"), trOut = el("div", "list"), trMsg = el("div", "msg"), trRow = el("div", "pill");
     trIn.type = "text"; trIn.placeholder = "example.com"; trIn.value = "1.1.1.1";
@@ -425,10 +487,12 @@
     );
     net.append(nRow, nMsg);
 
-    const awake = card("Keep awake", "power", "--disk-a", "--disk-b"), aRow = el("div", "pill");
-    tools.awakeBtn = btn("Keep Mac awake", () => call("awake_set", { on: !tools.awake }));
-    aRow.append(tools.awakeBtn);
-    awake.append(el("div", "sub", "Stops the Mac and display from sleeping until you turn it off or quit."), aRow);
+    const awake = card("Keep awake", "power", "--disk-a", "--disk-b", ""), aRow = el("div", "pill");
+    tools.awakeCv = awake.cv; tools.awakeInfo = el("div", "sub");
+    [[15, "15 min"], [30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [480, "8 h"], [0, "No limit"]].forEach(([m, l]) => aRow.append(btn(l, () => call("awake_start", { minutes: m }))));
+    tools.awakeStop = btn("Stop", () => call("awake_set", { on: false }), "danger");
+    aRow.append(tools.awakeStop);
+    awake.append(tools.awakeInfo, aRow);
 
     const timer = card("Timer", "clock", "--mem-a", "--mem-b"), tRow = el("div", "pill");
     tools.timerVal = timer.cv;
@@ -450,7 +514,7 @@
       }),
     );
     more.append(mRow, mMsg);
-    p.append(speed, tr, net, awake, timer, tools.hide, more);
+    p.append(speed, tr, net, awake, power, timer, tools.hide, more);
   }
 
   function render(d) {
@@ -465,7 +529,12 @@
     set($("#sub"), d.paused ? "Monitoring paused" : `${s.host || "This Mac"}${s.uptime ? " · up " + uptime(s.uptime) : ""}`);
     const pb = $("#b-pause"); const want = d.paused ? "play" : "pause"; if (pb.dataset.s !== want) { pb.dataset.s = want; pb.innerHTML = icon(want) + (d.paused ? "Resume" : "Pause"); }
     tools.awake = d.awake;
-    if (tools.awakeBtn) set($("span", tools.awakeBtn), d.awake ? "Allow sleep again" : "Keep Mac awake");
+    if (tools.awakeInfo) {
+      const [n, total] = d.awake_stats || [0, 0];
+      tools.awakeStop.hidden = !d.awake;
+      set(tools.awakeCv, d.awake ? (d.awake_left != null ? dur(d.awake_left) + " left" : "On") : "Off");
+      set(tools.awakeInfo, (d.awake ? (d.awake_trigger ? "Started by a trigger. " : d.awake_left != null ? "Stays awake until the time is up. " : "Stays awake until you stop it. ") : "Keeps the Mac from sleeping. Pick how long. ") + (n ? `${n} session${n > 1 ? "s" : ""}, ${dur(total)} awake since launch.` : ""));
+    }
     if (tools.timerVal) set(tools.timerVal, d.timer ? mmss(d.timer[0]) : "");
     if (tools.hideInfo) set(tools.hideInfo, d.hide === "hidden" ? "Icons are hidden." : d.hide === "revealed" ? "Hidden icons are revealed." : "All icons are shown.");
     if (tab === "ov") updateOverview(d);
@@ -482,6 +551,7 @@
     ["menubar", "Menu bar", "menubar", "--cpu-a", "--cpu-b", "Pick the modules, their order and how each one is drawn."],
     ["ping", "Ping & DNS", "activity", "--ping-a", "--ping-b", "Hosts, packet loss measurement, DNS monitoring and captive portals."],
     ["alerts", "Alerts", "bell", "--bad", "--disk-b", "Notifications when something needs your attention. Off by default."],
+    ["awake", "Keep awake", "power", "--disk-a", "--disk-b", "Timed sessions, triggers and limits, like Amphetamine."],
     ["hide", "Hide icons", "eyeoff", "--gpu-a", "--gpu-b", "Tuck menu bar icons away until you ask for them."],
     ["backup", "Backup", "archive", "--net-a", "--net-b", "Export, import or reset every setting."],
     ["about", "About", "info", "--mem-a", "--mem-b", "Version, updates and how to script Barwatch."],
@@ -619,6 +689,26 @@
     return out;
   }
 
+  function awakeGroups() {
+    const A = S.awake, list = (get, setv, ph) => text(() => get().join(", "), (v) => setv(v.split(",")), ph);
+    const num = (title, sub, key, max, suffix) => row(title, sub, number(() => A[key], (v) => (A[key] = v), 0, max, suffix));
+    return [
+      group("Sessions",
+        row("Keep the display on", "Off lets the screen sleep while the Mac stays awake", toggle(() => A.display, (v) => (A.display = v))),
+        row("Start a session when Barwatch starts", null, toggle(() => A.start_at_launch, (v) => (A.start_at_launch = v))),
+        row("Notify when a session starts or ends", null, toggle(() => A.notify, (v) => (A.notify = v))),
+        num("End on low battery", "On battery at or below this level. 0 = never", "low_battery", 90, "%")),
+      group("Triggers",
+        note("A session starts by itself while any trigger is true and ends when none is. Stopping it by hand pauses the triggers until they clear."),
+        row("On the power adapter", null, toggle(() => A.on_power, (v) => (A.on_power = v))),
+        num("Battery at or above", "0 = off", "battery_above", 100, "%"),
+        num("CPU at or above", "0 = off", "cpu_above", 100, "%"),
+        row("While these apps run", "Process names, comma separated", list(() => A.apps, (v) => (A.apps = v), "Xcode, Zoom")),
+        row("On these Wi-Fi networks", "Reading the network name needs Location Services", list(() => A.wifi, (v) => (A.wifi = v), "Home, Office"))),
+      group("Shortcuts", note("Menu bar: Keep awake for… · Terminal: barwatch awake 30 · URL: barwatch://awake?minutes=30")),
+    ];
+  }
+
   function backupGroups() {
     const ta = el("textarea"), msg = el("div", "msg"), bar2 = el("div", "pill"), wrap = el("div", "set col");
     ta.rows = 7; ta.placeholder = "Paste exported settings here to import them";
@@ -660,6 +750,10 @@
       group("Start-up",
         row("Launch at login", null, login),
         row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v)))),
+      group("Appearance",
+        row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
+        row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
+        row("Dashboard material", "Liquid Glass needs macOS 26 or later. Frosted is a classic blur, Solid is opaque. Applies the next time the dashboard opens.", select([["glass", "Liquid Glass"], ["frosted", "Frosted"], ["solid", "Solid"]], () => S.material || "glass", (v) => (S.material = v)))),
       group("Monitoring",
         row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
         row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo"))),
@@ -667,7 +761,7 @@
     return out;
   }
 
-  const BUILDERS = { general: generalGroups, menubar: menuBarGroups, ping: pingGroups, alerts: alertsGroups, hide: hideGroups, backup: backupGroups, about: aboutGroups };
+  const BUILDERS = { general: generalGroups, menubar: menuBarGroups, ping: pingGroups, alerts: alertsGroups, awake: awakeGroups, hide: hideGroups, backup: backupGroups, about: aboutGroups };
 
   async function buildSettings() {
     document.body.classList.add("solid", "settings-body");
@@ -707,6 +801,7 @@
     d.clocks = ok(s) ? s.clocks || [] : [];
     if (smart == null) { smart = ""; call("smart").then((r) => { if (ok(r) && r) smart = r; }); }
     render(d);
+    if (window.__FOCUS && !focusModule.done) { focusModule.done = true; focusModule(window.__FOCUS); }
     shown();
   }
   if (VIEW === "settings") buildSettings();

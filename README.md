@@ -26,9 +26,9 @@ Barwatch merges three open-source menu bar apps into one lean native-feeling too
 Every Stats module becomes its own menu bar item with a tiny live graph and a value, like Stats. Click one for the dashboard.
 
 <p align="center">
-  <img src="docs/screenshots/overview.jpg" width="260" alt="Overview">
-  <img src="docs/screenshots/network.jpg" width="260" alt="Network">
-  <img src="docs/screenshots/tools.jpg" width="260" alt="Tools">
+  <img src="docs/screenshots/ov.png" width="260" alt="Overview">
+  <img src="docs/screenshots/proc.png" width="260" alt="Processes">
+  <img src="docs/screenshots/tools.png" width="260" alt="Tools">
 </p>
 
 ## Why it is light
@@ -43,7 +43,7 @@ Details and the measurement method: [docs/RAM.md](docs/RAM.md), [docs/ARCHITECTU
 
 ## Install
 
-Download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch right-click the app and choose **Open** (or run `xattr -cr /Applications/Barwatch.app`).
+Download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.
 
 macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Barwatch has a shortcut button).
 
@@ -101,6 +101,22 @@ barwatch awake on | off          barwatch timer 25 | stop
 barwatch pause | resume | status | quit
 open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 ```
+
+### Keep awake (Amphetamine-style)
+
+- Sessions of 15 min to 8 h or open-ended, from the dashboard, the menu (**Keep awake for…**), `barwatch awake 30` or `barwatch://awake?minutes=30`.
+- Option to let the display sleep while the Mac stays awake; notifications when a session starts or ends; start a session at launch.
+- **Triggers**: stay awake while on the power adapter, while the battery is above a level, while the CPU is busy, while chosen apps run, or on chosen Wi-Fi networks. Stopping by hand pauses the trigger until its condition clears.
+- **End on low battery**, countdown, and session count / time since launch.
+
+### Newer extras
+
+- Dashboard opens on the card of the menu bar item you clicked; `⌘1`–`⌘4` switch tabs, `⌘,` opens Settings, `Esc` closes.
+- Dashboard material: real **Liquid Glass** (macOS 26+), frosted blur or solid.
+- **Quit** a process from the Processes tab (asks twice).
+- **Sleep display** and **Sleep Mac** buttons.
+- Temperature in °C or °F, network speeds in bytes or bits.
+- Speed test history, and click-to-copy for IP addresses.
 
 ## Feature parity
 

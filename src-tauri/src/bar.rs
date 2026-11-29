@@ -278,7 +278,7 @@ fn click_handler(module: String) -> impl Fn(&TrayIcon<Wry>, TrayIconEvent) + Sen
                 if module == CHEVRON {
                     app::hide_toggle(app);
                 } else {
-                    ui::open(app, "popover", Some(rect));
+                    ui::open_at(app, rect, &module);
                 }
             }
             TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } if module == CHEVRON => app::hide_reveal_all(app),
