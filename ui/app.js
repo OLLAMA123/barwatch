@@ -753,7 +753,7 @@
       group("Appearance",
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
-        row("Dashboard material", "Liquid Glass needs macOS 26 or later. Frosted is a classic blur, Solid is opaque. Applies the next time the dashboard opens.", select([["glass", "Liquid Glass"], ["frosted", "Frosted"], ["solid", "Solid"]], () => S.material || "glass", (v) => (S.material = v)))),
+        row("Dashboard material", "Liquid Glass (macOS 26 or later) and Frosted make the dashboard see-through, but use about 200 MB more graphics memory while it is open. Solid is lightest. Applies the next time the dashboard opens.", select([["solid", "Solid (lightest)"], ["glass", "Liquid Glass"], ["frosted", "Frosted"]], () => S.material || "solid", (v) => (S.material = v)))),
       group("Monitoring",
         row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
         row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo"))),

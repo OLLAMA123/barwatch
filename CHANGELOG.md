@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-- **Liquid Glass**: the dashboard is a translucent rounded panel over real Liquid Glass (macOS 26+), with a frosted blur or solid fallback (Settings › General › Dashboard material); glass capsule tab bar and dock, glass cards and switches. Simple Apple-style colours: system accent, monochrome icons, no logos or gradients.
+- **Liquid Glass look**: glass capsule tab bar and dock, glass cards and switches, rounded panel. Optional see-through dashboard over real Liquid Glass (macOS 26+) or a frosted blur (Settings › General › Dashboard material); the default Solid is lightest (about 100 MB for the whole dashboard while open, versus about 330 MB see-through), and Barwatch itself idles at about 20 MB. Simple Apple-style colours: system accent, monochrome icons, no logos or gradients.
 - **Keep awake** (Amphetamine feature set): timed or open-ended sessions (menu, dashboard, `barwatch awake 30`, `barwatch://awake?minutes=30`), display-sleep option, notifications, start at launch, end on low battery, triggers (power adapter, battery level, CPU, running apps, Wi-Fi networks), countdown and session stats.
 - **New**: click a menu bar item to open its card; `⌘1`–`⌘4`, `⌘,`, `Esc` in the dashboard; quit a process from the Processes tab; Sleep display / Sleep Mac; °C / °F; bits / bytes; speed test history; click-to-copy addresses.
 - Fixes: dashboard waits for its first frame before showing; first-run welcome; release pipeline builds a styled universal DMG.

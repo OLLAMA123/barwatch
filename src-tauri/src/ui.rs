@@ -208,6 +208,7 @@ fn apply_material(w: &tauri::WebviewWindow, material: &'static str, radius: f64)
         }
     }
     if material == "solid" {
+        round_corners(w, radius);
         return "solid";
     }
     let fx = tauri::window::EffectsBuilder::new()
@@ -219,6 +220,30 @@ fn apply_material(w: &tauri::WebviewWindow, material: &'static str, radius: f64)
         "frosted"
     } else {
         "solid"
+    }
+}
+
+/// Opaque page, rounded window: a clear window whose layer-backed content view clips to a rounded
+/// rectangle. Cheap: an opaque page keeps the WebKit GPU process small.
+#[cfg(target_os = "macos")]
+fn round_corners(w: &tauri::WebviewWindow, radius: f64) {
+    use objc2::{
+        msg_send,
+        runtime::{AnyObject, Bool},
+    };
+    let Ok(ptr) = w.ns_window() else { return };
+    // SAFETY: live NSWindow on the main thread; documented NSView / CALayer setters only.
+    unsafe {
+        let view: *mut AnyObject = msg_send![ptr.cast::<AnyObject>(), contentView];
+        if view.is_null() {
+            return;
+        }
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: radius];
+            let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+        }
     }
 }
 
@@ -277,7 +302,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                     .inner_size(POP_W, POP_H)
                     .resizable(false)
                     .decorations(false)
-                    .transparent(true)
+                    .transparent(material != "solid")
                     .always_on_top(true)
                     .skip_taskbar(true)
                     .visible(false)
@@ -303,7 +328,8 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                 }
                 let w2 = w.clone();
                 w.on_window_event(move |e| {
-                    if let WindowEvent::Focused(false) = e {
+                    // BARWATCH_KEEP_OPEN=1 keeps it open (memory measurements, screenshots).
+                    if let (WindowEvent::Focused(false), None) = (e, std::env::var_os("BARWATCH_KEEP_OPEN")) {
                         let _ = w2.close();
                     }
                 });

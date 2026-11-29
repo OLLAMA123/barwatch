@@ -112,7 +112,7 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 ### Newer extras
 
 - Dashboard opens on the card of the menu bar item you clicked; `⌘1`–`⌘4` switch tabs, `⌘,` opens Settings, `Esc` closes.
-- Dashboard material: real **Liquid Glass** (macOS 26+), frosted blur or solid.
+- Dashboard material: solid (default, lightest), real **Liquid Glass** (macOS 26+) or frosted blur; the see-through ones use about 200 MB more graphics memory while the dashboard is open.
 - **Quit** a process from the Processes tab (asks twice).
 - **Sleep display** and **Sleep Mac** buttons.
 - Temperature in °C or °F, network speeds in bytes or bits.

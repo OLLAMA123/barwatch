@@ -8,7 +8,7 @@ pub const MODULES: [&str; 11] = ["cpu", "mem", "gpu", "disk", "net", "batt", "pi
 /// Widget styles a module can be drawn with. `auto` picks the module's default.
 pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
-/// Dashboard backdrop: real Liquid Glass (macOS 26+), classic blur, or opaque.
+/// Dashboard backdrop: opaque (small), classic blur or real Liquid Glass (macOS 26+); the two translucent ones need a transparent page, which costs GPU memory.
 pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
 
 /// Keep-awake sessions: options, limits and triggers (a session runs while any trigger is true).
@@ -204,7 +204,7 @@ impl Default for Settings {
             public_ip: false,
             paused: false,
             dock_icon: false,
-            material: "glass".into(),
+            material: "solid".into(),
             awake: AwakeSettings::default(),
             clocks: vec![],
             alerts: AlertSettings::default(),
@@ -265,7 +265,7 @@ impl Settings {
         }
         self.awake.sanitize();
         if !MATERIALS.contains(&self.material.as_str()) {
-            self.material = "glass".into();
+            self.material = "solid".into();
         }
         self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
         self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
         let mut s = Settings { material: "neon".into(), ..Default::default() };
         s.sanitize();
-        assert_eq!(s.material, "glass");
+        assert_eq!(s.material, "solid");
     }
 
     #[test]
