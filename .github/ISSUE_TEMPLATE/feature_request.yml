@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest something Barwatch should do
+description: Suggest something Top Frame should do
 labels: [enhancement]
 body:
   - type: textarea

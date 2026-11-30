@@ -516,7 +516,7 @@ fn lid_event(app: &AppHandle, closed: bool) {
     let name = lid_action_name(&cfg.action);
     lid_log(&st, format!("lid closed: {name} in {} s", cfg.delay_s));
     if cfg.notify {
-        alerts::notify("Lid closed", &format!("Barwatch will {name} in {} s. Open the lid to cancel.", cfg.delay_s));
+        alerts::notify("Lid closed", &format!("Top Frame will {name} in {} s. Open the lid to cancel.", cfg.delay_s));
     }
     sync_lid_menu(&st, false);
     st.wake();
@@ -906,11 +906,11 @@ fn update_busy(st: &AppState) -> bool {
 
 /// Downloads and installs the latest release over this app, then restarts into it.
 async fn update_now(app: &AppHandle) -> Result<Option<String>, String> {
-    let bundle = tools::own_bundle().ok_or("Barwatch is not running from an app bundle")?;
+    let bundle = tools::own_bundle().ok_or("Top Frame is not running from an app bundle")?;
     let b2 = bundle.clone();
     let installed = blocking(move || tools::update_bundle(&b2, env!("CARGO_PKG_VERSION"))).await??;
     if let Some(tag) = &installed {
-        alerts::notify("Barwatch updated", &format!("Restarting with {tag}."));
+        alerts::notify("Top Frame updated", &format!("Restarting with {tag}."));
         tools::relaunch_after_exit(&bundle);
         app.exit(0);
     }
@@ -918,7 +918,7 @@ async fn update_now(app: &AppHandle) -> Result<Option<String>, String> {
 }
 
 /// Automatic updates: first look 2 minutes after launch, then every 6 hours. A found update
-/// waits (re-checked hourly) while Barwatch is busy, so nothing running is cut short. The armed
+/// waits (re-checked hourly) while Top Frame is busy, so nothing running is cut short. The armed
 /// lid action and all settings survive the restart.
 fn spawn_updater(app: &AppHandle) {
     let a = app.clone();
@@ -934,7 +934,7 @@ fn spawn_updater(app: &AppHandle) {
                 } else if let Err(e) = update_now(&a).await {
                     // Say it once per problem, not every few hours.
                     if e != told {
-                        alerts::notify("Barwatch could not update itself", &e);
+                        alerts::notify("Top Frame could not update itself", &e);
                         told = e;
                     }
                 }
@@ -948,7 +948,7 @@ fn spawn_updater(app: &AppHandle) {
 
 fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     let row = |text: &str| MenuItem::with_id(app, "open", text, true, None::<&str>);
-    let head = MenuItem::with_id(app, "head", concat!("Barwatch ", env!("CARGO_PKG_VERSION")), false, None::<&str>)?;
+    let head = MenuItem::with_id(app, "head", concat!("Top Frame ", env!("CARGO_PKG_VERSION")), false, None::<&str>)?;
     let rows = vec![
         (row("CPU")?, String::new()),
         (row("Memory")?, String::new()),
@@ -1013,7 +1013,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     } else {
         None
     };
-    let quit = MenuItem::with_id(app, "quit", "Quit Barwatch", true, Some("CmdOrCtrl+Q"))?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Top Frame", true, Some("CmdOrCtrl+Q"))?;
     let (s1, s2, s3) = (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?, PredefinedMenuItem::separator(app)?);
 
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&head, &s1];
@@ -1168,7 +1168,7 @@ pub fn hide_to(app: &AppHandle, mode: hide::Mode) {
     }
 }
 
-/// Tells the user how to get the icons back, because Barwatch's own icons may be hidden too.
+/// Tells the user how to get the icons back, because Top Frame's own icons may be hidden too.
 /// Once a minute at most; never for the automatic hide after a reveal.
 fn announce_hidden() {
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -1280,7 +1280,7 @@ struct Dash {
     awake_left: Option<u64>,
     /// Started by a trigger rather than by hand.
     awake_trigger: bool,
-    /// (sessions, seconds awake in total) since Barwatch started.
+    /// (sessions, seconds awake in total) since Top Frame started.
     awake_stats: (u32, u64),
     timer: Option<(u64, u64)>,
     outages: Vec<history::Outage>,
@@ -1398,7 +1398,7 @@ fn diagnostics(st: &AppState) -> String {
     let b = s.battery.as_ref().map_or("no battery".to_string(), |b| format!("{:.0}%, {} cycles", b.percent, b.cycles.unwrap_or(0)));
     let net = v.targets.iter().map(|t| format!("{} avg {} loss {:.0}%", t.host, fmt::ms(t.avg), t.loss)).collect::<Vec<_>>().join("; ");
     format!(
-        "Barwatch {}\n{} on {}\nCPU {:.0}% (user {:.0} / system {:.0}), {} P + {} E cores\nMemory {} of {} (app {}, wired {}, compressed {}), swap {}\nDisk {} of {}\nBattery {}\nNetwork ↓ {}/s ↑ {}/s, {}\nHide icons: {} (supported: {})\nMenu bar: {}",
+        "Top Frame {}\n{} on {}\nCPU {:.0}% (user {:.0} / system {:.0}), {} P + {} E cores\nMemory {} of {} (app {}, wired {}, compressed {}), swap {}\nDisk {} of {}\nBattery {}\nNetwork ↓ {}/s ↑ {}/s, {}\nHide icons: {} (supported: {})\nMenu bar: {}",
         env!("CARGO_PKG_VERSION"),
         s.os,
         s.host,
@@ -1552,7 +1552,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         }
         "settings_export" => to_json(serde_json::to_string_pretty(&*lock(&st.cfg)).map_err(|e| e.to_string())?),
         "settings_import" => {
-            let new: Settings = serde_json::from_str(str_arg(&args, "json")?).map_err(|e| format!("not a Barwatch settings file: {e}"))?;
+            let new: Settings = serde_json::from_str(str_arg(&args, "json")?).map_err(|e| format!("not a Top Frame settings file: {e}"))?;
             to_json(apply_settings(app, &st, new)?)
         }
         "settings_reset" => to_json(apply_settings(app, &st, Settings::default())?),
@@ -1681,7 +1681,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             to_json(lid_view(&st))
         }
         "lid_disarm" => {
-            lid_disarm(app, "from Barwatch");
+            lid_disarm(app, "from Top Frame");
             to_json(lid_view(&st))
         }
         "lid_skip" => {
@@ -1903,7 +1903,7 @@ pub fn run() {
             Ok(())
         })
         .build(crate::context())
-        .expect("failed to build Barwatch");
+        .expect("failed to build Top Frame");
 
     app.run(|app, event| match event {
         // Never quit just because no window is open.

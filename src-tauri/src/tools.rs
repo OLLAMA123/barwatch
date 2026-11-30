@@ -268,7 +268,7 @@ fn plist_value(plist: &std::path::Path, key: &str) -> Option<String> {
 
 /// Installs the latest release over `bundle` when it is newer than `current`. `Ok(None)`: up to
 /// date. Nothing is touched unless the download matches the release's SHA-256, passes
-/// `codesign --verify`, and is Barwatch at the promised version; the old app is put back if the
+/// `codesign --verify`, and matches the app ID and promised version; the old app is put back if the
 /// swap fails half way.
 pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<String>, String> {
     use std::fs;
@@ -325,6 +325,7 @@ pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<S
         if !ok("/usr/bin/ditto", &["-x", "-k", zip_s, x_s]) {
             return Err("could not unpack the download".into());
         }
+        // The release ZIP keeps this entry so older Barwatch versions can update in place.
         let new_app = x.join("Barwatch.app");
         let new_s = new_app.to_str().ok_or("unexpected archive layout")?;
         if !new_app.is_dir() || !ok("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]) {
@@ -335,14 +336,14 @@ pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<S
         let ver = plist_value(&plist, "CFBundleShortVersionString");
         let own_id = plist_value(&bundle.join("Contents/Info.plist"), "CFBundleIdentifier");
         if id.is_none() || id != own_id || ver.as_deref() != Some(tag.trim_start_matches('v')) {
-            return Err("the download is not the expected Barwatch version".into());
+            return Err("the download is not the expected Top Frame version".into());
         }
         // Swap in place, next to the old app (same volume, so the renames are atomic).
         let (staged, old) = (parent.join(".Barwatch-update.app"), parent.join(".Barwatch-previous.app"));
         let _ = fs::remove_dir_all(&staged);
         let _ = fs::remove_dir_all(&old);
         if !ok("/usr/bin/ditto", &[new_s, staged.to_str().ok_or("unsupported app location")?]) {
-            return Err(format!("cannot write to {} (install Barwatch somewhere you can write, like Applications)", parent.display()));
+            return Err(format!("cannot write to {} (install Top Frame somewhere you can write, like Applications)", parent.display()));
         }
         fs::rename(bundle, &old).map_err(|e| e.to_string())?;
         if let Err(e) = fs::rename(&staged, bundle) {

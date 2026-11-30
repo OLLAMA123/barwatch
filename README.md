@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/128x128@2x.png" width="112" alt="Barwatch icon">
+  <img src="src-tauri/icons/128x128@2x.png" width="112" alt="Top Frame icon">
 </p>
 
 <h1 align="center">Barwatch</h1>
@@ -15,9 +15,9 @@
   <img alt="License GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-green">
 </p>
 
-Barwatch merges three open-source menu bar apps into one lean native-feeling tool and adds a lot on top:
+Top Frame merges three open-source menu bar apps into one lean native-feeling tool and adds a lot on top:
 
-| Idea | From | In Barwatch |
+| Idea | From | In Top Frame |
 | --- | --- | --- |
 | A calm menu bar that hides icons until you ask | [Dimble](https://github.com/fif7y/dimble) | **Hide**: per-app sections, hotkeys, hover reveal, chevron |
 | Network and DNS monitoring at a glance | [PingBar](https://github.com/jedisct1/pingbar) | **Ping**: latency, loss, jitter, DNS, captive portals |
@@ -31,6 +31,7 @@ A **Keep awake** cup can live in the menu bar too (click it, or press ⌥⌘A), 
   <img src="docs/screenshots/proc.png" width="260" alt="Processes">
   <img src="docs/screenshots/tools.png" width="260" alt="Tools">
 </p>
+<p align="center"><em>Screenshots use sample data.</em></p>
 
 ## Why it is light
 
@@ -50,18 +51,20 @@ Easiest, on any Mac (also updates an existing install):
 curl -fsSL https://raw.githubusercontent.com/OLLAMA123/barwatch/main/scripts/install.sh | bash
 ```
 
-It downloads the latest release, checks its SHA-256, puts Barwatch in Applications, clears the download quarantine and opens it. After that Barwatch keeps itself up to date: it checks every 6 hours and installs new versions on its own while you are not using it (Settings › General).
+It downloads the latest release, checks its SHA-256, puts Top Frame in Applications, clears the download quarantine and opens it. After that Top Frame keeps itself up to date: it checks every 6 hours and installs new versions on its own while you are not using it (Settings › General).
 
-Or download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.
+Or download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Top Frame** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine "/Applications/Top Frame.app"` once.
 
-macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Barwatch has a shortcut button).
+macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Top Frame has a shortcut button).
 
-**Trouble on another Mac?** "Barwatch is damaged" or "cannot be opened" means the download quarantine: use the install command above, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app`. No icons: allow Barwatch under System Settings › Menu Bar, and make room (a full menu bar hides the newest icons). Hiding other apps' icons needs macOS 27; everything else runs on macOS 12 or later, Apple silicon or Intel.
+**Trouble on another Mac?** "Top Frame is damaged" or "cannot be opened" means the download quarantine: use the install command above, or run `xattr -dr com.apple.quarantine "/Applications/Top Frame.app"`. No icons: allow Top Frame under System Settings › Menu Bar, and make room (a full menu bar hides the newest icons). Hiding other apps' icons needs macOS 27; everything else runs on macOS 12 or later, Apple silicon or Intel.
 
-Optional, to use the `barwatch` command in a terminal:
+Automatic updates replace the app in place, so an existing copy may still be named `Barwatch.app` in Finder. Run the installer above to switch to `Top Frame.app`.
+
+Optional, to set up or refresh the `barwatch` command in a terminal:
 
 ```bash
-ln -s /Applications/Barwatch.app/Contents/MacOS/barwatch /opt/homebrew/bin/barwatch
+ln -sf "/Applications/Top Frame.app/Contents/MacOS/barwatch" /opt/homebrew/bin/barwatch
 ```
 
 Maintainers: run **Actions › Release › Run workflow** (or push a `v*` tag) to build the universal `.dmg` and attach it to a GitHub release.
@@ -127,7 +130,7 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - The lid must stay shut for the delay (0-60 s); opening it cancels. Cancel a countdown from the menu, or skip the next close.
 - Only on battery or only on the adapter, ignore while an external display is connected, notification, dry run, presets (Default, Safe, Desk, Guard, Battery), activity log.
 - Lid events come straight from IOKit (no polling), and the lid and conditions are checked again at the moment of action.
-- Arming asks for the administrator password once per Barwatch run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Barwatch quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run. Not ported from Lidkill: the "Lid Page" website window and the no-flush `nuke` mode.
+- Arming asks for the administrator password once per Top Frame run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Top Frame quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run. Not ported from Lidkill: the "Lid Page" website window and the no-flush `nuke` mode.
 
 ### Newer extras
 
@@ -145,7 +148,7 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 <details>
 <summary><b>Dimble</b></summary>
 
-| Dimble feature | Barwatch |
+| Dimble feature | Top Frame |
 | --- | --- |
 | Hide and reveal menu bar icons on macOS 27 | ✅ same system mechanism |
 | Visible / Hidden / Always hidden sections | ✅ per app |
@@ -170,7 +173,7 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 <details>
 <summary><b>PingBar</b></summary>
 
-| PingBar feature | Barwatch |
+| PingBar feature | Top Frame |
 | --- | --- |
 | Latency in the menu bar, loss ring | ✅ ring widget |
 | Packet loss passive / active, window, thresholds | ✅ |
@@ -185,7 +188,7 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 <details>
 <summary><b>Stats</b></summary>
 
-| Stats feature | Barwatch |
+| Stats feature | Top Frame |
 | --- | --- |
 | CPU (usage, split, cores, load, uptime, top processes) | ✅ |
 | CPU frequency | ❌ needs privileged access |
@@ -206,18 +209,18 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 
 ## Privacy
 
-Everything stays on your Mac. The only traffic Barwatch generates:
+Everything stays on your Mac. The only traffic Top Frame generates:
 
 - ICMP / TCP probes and DNS queries to the hosts and resolvers you configure (defaults 1.1.1.1, 8.8.8.8, 9.9.9.9 and your system resolver);
 - an HTTP request to `captive.apple.com` once a minute for portal detection (switch off in Settings);
 - `api.ipify.org` every 10 minutes **only if** you turn on "Show public IP";
 - `api.github.com` **only when** you press "Check for updates".
 
-Changing DNS or flushing the cache goes through macOS's own administrator dialog. Barwatch never stores a password. The tray and UI processes talk over a Unix socket (mode 0600) in your per-user temp folder.
+Changing DNS or flushing the cache goes through macOS's own administrator dialog. Top Frame never stores a password. The tray and UI processes talk over a Unix socket (mode 0600) in your per-user temp folder.
 
 ## Limits and honest notes
 
-- **Hiding uses a private macOS 27 API** (`MenuBarClientCore` assessment mode, the same mechanism Dimble relies on). The call is accepted on macOS 27.2.1 and the Hidden / Revealed / All switching works, but the author could not look at the screen while developing (no screen-recording or accessibility access), so the visual result, including whether Barwatch's own items stay visible while others are hidden, is **unverified**. Hotkeys, `barwatch reveal` and `barwatch://reveal-all` always work even if the icons are gone. Apple may change the API in any point release, and it cannot be offered on older systems (the old "push icons off screen" trick no longer works on macOS 27). Hiding can only work per app, as in Dimble. Run from a bundled `.app`: an unbundled dev binary has no bundle id and hides its own items too.
+- **Hiding uses a private macOS 27 API** (`MenuBarClientCore` assessment mode, the same mechanism Dimble relies on). The call is accepted on macOS 27.2.1 and the Hidden / Revealed / All switching works, but the author could not look at the screen while developing (no screen-recording or accessibility access), so the visual result, including whether Top Frame's own items stay visible while others are hidden, is **unverified**. Hotkeys, `barwatch reveal` and `barwatch://reveal-all` always work even if the icons are gone. Apple may change the API in any point release, and it cannot be offered on older systems (the old "push icons off screen" trick no longer works on macOS 27). Hiding can only work per app, as in Dimble. Run from a bundled `.app`: an unbundled dev binary has no bundle id and hides its own items too.
 - Some Control Center extras (AirDrop, Focus, a running timer) are removed by macOS itself while hiding is active and return when it ends.
 - Notifications are delivered with `osascript`, so macOS attributes them to *Script Editor*.
 - Wi-Fi network names need Location Services. Fans, voltage and CPU frequency are not available without privileged access.
@@ -237,4 +240,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). `scripts/measure-ram.sh` reproduces the 
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). Barwatch contains no code from Dimble (GPL-3.0), PingBar (MIT) or Stats (MIT); it reimplements their ideas in Rust. Thanks to their authors.
+GPL-3.0-or-later, see [LICENSE](LICENSE). Top Frame contains no code from Dimble (GPL-3.0), PingBar (MIT) or Stats (MIT); it reimplements their ideas in Rust. Thanks to their authors.
+
+Barwatch is now called **Top Frame**.

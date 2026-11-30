@@ -1,4 +1,4 @@
-// Barwatch: hide menu bar icons, watch your network, monitor your Mac. One tiny Rust/Tauri app.
+// Top Frame: hide menu bar icons, watch your network, monitor your Mac. One tiny Rust/Tauri app.
 //
 // Three modes of one binary: the tray process (default, no web view), the short-lived UI
 // process (`--ui popover|settings`) that shows the dashboard or the settings, and a tiny
@@ -35,7 +35,7 @@ pub fn context() -> tauri::Context {
 }
 
 const HELP: &str = "\
-Barwatch: hide menu bar icons, watch your network, monitor your Mac.
+Top Frame: hide menu bar icons, watch your network, monitor your Mac.
 
 Usage: barwatch [COMMAND]
 

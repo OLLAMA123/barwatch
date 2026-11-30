@@ -8,7 +8,7 @@ body:
     validations: { required: true }
   - type: input
     id: version
-    attributes: { label: Barwatch version, placeholder: "0.1.0" }
+    attributes: { label: Top Frame version, placeholder: "0.1.0" }
   - type: input
     id: macos
     attributes: { label: macOS version and Mac model, placeholder: "macOS 27.2.1, MacBook Pro M3" }
