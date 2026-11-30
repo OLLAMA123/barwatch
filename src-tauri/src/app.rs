@@ -715,6 +715,12 @@ fn awake_stop(app: &AppHandle) {
     sync_nosleep(app);
 }
 
+/// Menu bar cup, ⌥⌘A: starts a session (default length) or stops the running one.
+pub fn awake_toggle(app: &AppHandle) {
+    let on = awake_on(&app.state::<AppState>());
+    awake_set(app, !on);
+}
+
 /// The plain on switch uses the default session length from the settings.
 fn awake_set(app: &AppHandle, on: bool) {
     if on {
@@ -840,7 +846,8 @@ fn spawn_sampler(app: AppHandle) {
                         wifi: !aw.wifi.is_empty(),
                         detail: ui,
                     };
-                    let snap = sampler.tick(&want);
+                    // Drains whatever the system frameworks autorelease on this run-loop-less thread.
+                    let snap = objc2::rc::autoreleasepool(|_| sampler.tick(&want));
                     *lock(&st.snap) = snap.clone();
                     on_battery = snap.battery.as_ref().is_some_and(|b| !b.plugged);
                     let view = lock(&st.ping).view();
@@ -866,11 +873,12 @@ fn spawn_sampler(app: AppHandle) {
                         dns_revert(&st, &prev_captive, &view.captive.state);
                     }
                     prev_captive.clone_from(&view.captive.state);
-                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
+                    let awake = awake_on(&st).then(|| awake_left(&st));
+                    let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg), awake };
                     refresh(&a, &st, &cfg, snap, view, ctx);
                 }
                 // Long-running processes slowly collect freed-but-kept heap pages; hand them back.
-                if trimmed.elapsed() >= Duration::from_secs(600) {
+                if trimmed.elapsed() >= Duration::from_secs(300) {
                     trimmed = Instant::now();
                     trim_heap();
                 }
@@ -1635,6 +1643,8 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             Ok(Value::Null)
         }
         "ui_take" => to_json(lock(&st.ui_req).take()),
+        // Saved daily totals (today's running numbers are in the snapshot).
+        "usage_history" => to_json(history::Usage::load(&st.data_dir.join("usage.json")).days),
         "lid_status" => to_json(lid_view(&st)),
         "lid_arm" => {
             let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(10_080);
@@ -1796,13 +1806,15 @@ pub fn run() {
                 let _ = handle.set_dock_visibility(true);
             }
 
-            if hide::supported() {
+            {
+                // Global shortcuts work on every Mac; the hide ones only where hiding does.
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-                let (toggle, all, dash, search) = (
+                let (toggle, all, dash, search, awake) = (
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Comma),
                     Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Comma),
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Period),
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyK),
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyA),
                 );
                 handle.plugin(
                     tauri_plugin_global_shortcut::Builder::new()
@@ -1818,15 +1830,18 @@ pub fn run() {
                                 ui::open(app, "popover", None);
                             } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::KeyK) {
                                 ui::open_section_popover(app, "search");
+                            } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::KeyA) {
+                                awake_toggle(app);
                             }
                         })
                         .build(),
                 )?;
                 // A taken shortcut is not an error worth failing start-up for.
-                for sc in [toggle, all, dash, search] {
+                let list = if hide::supported() { vec![toggle, all, dash, search, awake] } else { vec![dash, awake] };
+                for sc in list {
                     let _ = handle.global_shortcut().register(sc);
                 }
-                if cfg.hide.enabled {
+                if cfg.hide.enabled && hide::supported() {
                     hide_post(&handle, hide::Mode::Hidden);
                     sync_mouse(&handle, &cfg.hide);
                 }

@@ -24,7 +24,7 @@ Barwatch merges three open-source menu bar apps into one lean native-feeling too
 | System monitor in the menu bar | [Stats](https://github.com/exelban/Stats) | **Stats**: CPU, GPU, memory, disks, network, Wi-Fi, battery, sensors |
 | A configurable action when you close the lid | [Lidkill](https://github.com/samckaplan/lidkill) | **Lid action**: power off or restart on lid close, countdown, conditions |
 
-Every Stats module becomes its own menu bar item with a tiny live graph and a value, like Stats. Click one for the dashboard.
+A **Keep awake** cup can live in the menu bar too (click it, or press ⌥⌘A), and the Network tab keeps 30 days of data usage. Every Stats module becomes its own menu bar item with a tiny live graph and a value, like Stats. Click one for the dashboard.
 
 <p align="center">
   <img src="docs/screenshots/ov.png" width="260" alt="Overview">

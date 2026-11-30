@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 /// Modules that can appear in the menu bar, in the order the settings list them.
-pub const MODULES: [&str; 11] = ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer"];
+pub const MODULES: [&str; 12] = ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer", "awake"];
 /// Widget styles a module can be drawn with. `auto` picks the module's default.
 pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 6] = ["chevron", "arrow", "dots", "eye", "line", "circle"];
@@ -313,7 +313,7 @@ impl Default for Settings {
             paused: false,
             dock_icon: false,
             material: "solid".into(),
-            ui_keep_s: 15,
+            ui_keep_s: 5,
             update_check: true,
             awake: AwakeSettings::default(),
             lid: LidSettings::default(),

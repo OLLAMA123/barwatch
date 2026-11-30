@@ -30,23 +30,40 @@ impl Wifi {
 
 #[cfg(target_os = "macos")]
 pub fn read() -> Option<Wifi> {
-    use objc2_core_wlan::CWWiFiClient;
-    // SAFETY: plain property reads on CoreWLAN objects.
-    unsafe {
-        let iface = CWWiFiClient::sharedWiFiClient().interface()?;
-        if !iface.powerOn() {
-            return None;
-        }
-        let rssi = iface.rssiValue() as i32;
-        // rssi 0 means "not associated".
-        (rssi != 0).then(|| Wifi {
-            ssid: iface.ssid().map(|s| s.to_string()),
-            rssi,
-            noise: iface.noiseMeasurement() as i32,
-            tx_rate: iface.transmitRate(),
-            channel: iface.wlanChannel().map_or(0, |c| c.channelNumber() as u32),
-        })
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2_core_wlan::{CWInterface, CWWiFiClient};
+    use std::cell::RefCell;
+    thread_local! {
+        // One interface object per thread: asking the client for a new one on every read left
+        // XPC request objects behind each time.
+        static IFACE: RefCell<Option<Retained<CWInterface>>> = const { RefCell::new(None) };
     }
+    // Every CoreWLAN getter is an XPC round trip that autoreleases its request objects. The
+    // sampler thread has no run loop, so without this pool they were never freed.
+    autoreleasepool(|_| {
+        IFACE.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            // SAFETY: plain property reads on CoreWLAN objects.
+            unsafe {
+                if cell.is_none() {
+                    *cell = CWWiFiClient::sharedWiFiClient().interface();
+                }
+                let iface = cell.as_ref()?;
+                if !iface.powerOn() {
+                    return None;
+                }
+                let rssi = iface.rssiValue() as i32;
+                // rssi 0 means "not associated".
+                (rssi != 0).then(|| Wifi {
+                    ssid: iface.ssid().map(|s| s.to_string()),
+                    rssi,
+                    noise: iface.noiseMeasurement() as i32,
+                    tx_rate: iface.transmitRate(),
+                    channel: iface.wlanChannel().map_or(0, |c| c.channelNumber() as u32),
+                })
+            }
+        })
+    })
 }
 
 #[cfg(not(target_os = "macos"))]

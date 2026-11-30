@@ -12,6 +12,7 @@
   --fg3: rgba(60, 60, 67, .38);
   --bg: #f2f2f7;
   --panel: #f5f5f7;
+  --bar: #ffffff;
   --tint: rgba(247, 249, 255, .42);
   --glass: linear-gradient(160deg, rgba(255, 255, 255, .74), rgba(255, 255, 255, .46));
   --glass-solid: rgba(255, 255, 255, .60);
@@ -47,6 +48,7 @@
     --fg3: rgba(235, 235, 245, .32);
     --bg: #1c1c1e;
     --panel: #212125;
+    --bar: #2f2f35;
     --s4: #636366;
     --tint: rgba(26, 26, 32, .48);
     --glass: linear-gradient(160deg, rgba(255, 255, 255, .15), rgba(255, 255, 255, .07));
@@ -126,7 +128,11 @@ main { flex: 1; min-height: 0; position: relative; }
   to { box-shadow: 0 0 0 14px rgba(10, 132, 255, 0), var(--rim), var(--lift); }
 }
 /* the dock: a floating glass capsule */
-.app > .ft { position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 2; display: flex; gap: 2px; padding: 5px; border-radius: 99px; background: var(--glass-solid); box-shadow: var(--rim), var(--lift); }
+.app > .ft { position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 2; display: flex; gap: 2px; padding: 5px; border-radius: 99px; background: var(--bar); box-shadow: var(--rim), var(--lift); }
+/* Content fades out before it reaches the floating bar instead of showing through it. */
+.app::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 88px; z-index: 1; pointer-events: none; background: linear-gradient(to bottom, transparent, var(--panel) 62%); }
+html[data-m=glass] .app::after, html[data-m=frosted] .app::after { background: linear-gradient(to bottom, transparent, var(--tint) 62%); }
+html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var(--glass-solid); }
 .ft .sp { flex: 1; }
 .ft .btn { flex: none; padding: 8px 15px; background: transparent; box-shadow: none; }
 .ft .btn:hover { background: var(--well); box-shadow: none; }
@@ -313,3 +319,10 @@ input.find { width: 100%; margin-top: 10px; }
 .tag.visible { background: rgba(52,199,89,.16); }
 .tag.always { background: rgba(255,69,58,.14); }
 @media (max-width: 700px) { .lanes { grid-template-columns: 1fr; } }
+
+/* data usage bars */
+.ubars { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; height: 86px; margin: 10px 0 6px; align-items: end; }
+.ub { height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; }
+.ub i { width: 100%; max-width: 26px; border-radius: 6px 6px 3px 3px; background: linear-gradient(to top, var(--net-a), var(--net-b)); transition: height .4s; }
+.ub span { font-size: 10.5px; color: var(--fg2); }
+.ub:last-child span { color: var(--fg); font-weight: 600; }

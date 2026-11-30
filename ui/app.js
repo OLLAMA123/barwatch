@@ -280,13 +280,13 @@
     const m = ov.mem, mr = m.r, mp = (100 * s.mem_used) / Math.max(1, s.mem_total);
     m.ring.set(mp / 100, String(Math.round(mp)), "%", "Used");
     set(mr.tot, `${gbn(s.mem_used)} of ${gbn(s.mem_total)} GB`);
-    set(mr.line, ["", "Pressure normal", "Pressure rising", "Pressure critical"][s.mem_pressure] || "");
+    set(mr.line, `${gb(s.mem_free + s.mem_cached)} available`);
     const parts = [["App", s.mem_app, "--s1"], ["Wired", s.mem_wired, "--s2"], ["Compressed", s.mem_compressed, "--s3"], ["Cached", s.mem_cached, "--s4"], ["Free", s.mem_free, "--track"]];
     if (!mr.stack.children.length) { parts.forEach(([, , col]) => { const i = el("i"); i.style.background = `var(${col})`; mr.stack.append(i); }); parts.slice(0, 4).forEach(([n, , col]) => { const sp = el("span"); const dot = el("i"); dot.style.background = `var(${col})`; sp.append(dot, el("b", "", ""), document.createTextNode("")); sp.lastChild.textContent = n; mr.legend.append(sp); }); }
     [...mr.stack.children].forEach((i, k) => (i.style.width = (100 * parts[k][1]) / Math.max(1, s.mem_total) + "%"));
     [...mr.legend.children].forEach((sp, k) => { sp.children[1].textContent = gb(parts[k][1]) + " "; sp.children[1].style.fontWeight = 600; sp.children[1].style.color = "var(--fg)"; });
     set(mr.swap, s.swap_total ? `Swap ${gb(s.swap_used)} of ${gb(s.swap_total)}` : "No swap in use");
-    const pr = ["", "Normal", "Warning", "Critical"][s.mem_pressure];
+    const pr = ["", "Pressure normal", "Pressure rising", "Pressure critical"][s.mem_pressure];
     mr.chip.replaceChildren(...(pr ? [chip(pr, s.mem_pressure === 2 ? "warn" : s.mem_pressure === 3 ? "bad" : "")] : []));
     m.spark.set(s.mem_hist, 100, true);
 
@@ -362,10 +362,34 @@
       <div class="pill"><input type="text" id="dns-custom" placeholder="Custom: 1.1.1.1, 9.9.9.9"><button class="btn" id="dns-go2">Use</button></div>
       <div class="msg" id="dns-msg">Changing DNS asks for your administrator password.</div></section>`));
     p.firstChild.style.display = "contents"; p.firstChild.id = "net-live";
+    // Data usage: today live, earlier days from the saved daily totals.
+    const du = card("Data usage", "activity", "--net-a", "--net-b", "");
+    tools.usage = { cv: du.cv, bars: el("div", "ubars"), kv: el("div"), key: "" };
+    du.append(tools.usage.bars, tools.usage.kv); p.append(du);
     $("#dns-go").addEventListener("click", () => applyDns("dns_set", { preset: $("#dns-sel").value }));
     $("#dns-go2").addEventListener("click", () => applyDns("dns_set_custom", { servers: $("#dns-custom").value }));
   }
+  let usageDays = [], usageAt = 0;
+  function drawUsage(s) {
+    const u = tools.usage; if (!u) return;
+    if (Date.now() - usageAt > 60000) { usageAt = Date.now(); call("usage_history").then((h) => { if (ok(h)) { usageDays = h; u.key = ""; } }); }
+    const days = [...usageDays, ["today", s.today_down, s.today_up]];
+    const week = days.slice(-7), sum = (list) => list.reduce((a, [, dn, up]) => a + dn + up, 0);
+    const key = week.map((x) => x[1] + x[2]).join();
+    set(u.cv, size(s.today_down + s.today_up) + " today");
+    if (key === u.key) return; u.key = key;
+    const max = Math.max(1, ...week.map(([, dn, up]) => dn + up));
+    u.bars.replaceChildren(...week.map(([day, dn, up]) => {
+      const col = el("div", "ub"), bar = el("i"), lbl = day === "today" ? "Today" : new Date(day + "T12:00").toLocaleDateString(undefined, { weekday: "short" });
+      bar.style.height = Math.max(3, (100 * (dn + up)) / max) + "%"; col.title = `${lbl}: ↓ ${size(dn)} ↑ ${size(up)}`;
+      col.append(bar, el("span", "", lbl)); return col;
+    }));
+    const rows = [["Today", `↓ ${size(s.today_down)} ↑ ${size(s.today_up)}`], [`Last ${week.length} days`, size(sum(week))]];
+    if (days.length > week.length) rows.push([`Last ${days.length} days`, size(sum(days))]);
+    u.kv.replaceChildren(kvEl(rows));
+  }
   function renderNet(d) {
+    drawUsage(d.snap);
     const p = d.ping, out = [], st = p.captive.state;
     if (st === "portal") {
       const b = el("div", "banner"); b.append(el("b", "", "Captive portal: sign in to use this network"));
@@ -617,7 +641,7 @@
   }
 
   // ------------------------------------------------------------ settings
-  const MODS = [["cpu", "CPU"], ["mem", "Memory"], ["gpu", "GPU"], ["disk", "Disk"], ["net", "Network speed"], ["batt", "Battery"], ["ping", "Ping"], ["temp", "CPU temperature"], ["wifi", "Wi-Fi signal"], ["clock", "Clock"], ["timer", "Timer"]];
+  const MODS = [["cpu", "CPU"], ["mem", "Memory"], ["gpu", "GPU"], ["disk", "Disk"], ["net", "Network speed"], ["batt", "Battery"], ["ping", "Ping"], ["temp", "CPU temperature"], ["wifi", "Wi-Fi signal"], ["clock", "Clock"], ["timer", "Timer"], ["awake", "Keep awake (click toggles)"]];
   const STYLES = [["auto", "Automatic"], ["text", "Text"], ["bars", "Bar graph"], ["line", "Line graph"], ["gauge", "Capsule"], ["ring", "Ring"]];
   const SYS = [[2, "Clock"], [8, "Control Center"], [6, "Wi-Fi"], [1, "Bluetooth"], [0, "Battery"], [5, "Sound"], [3, "Displays"], [4, "Keyboard"], [7, "Screen Mirroring"]];
   const SPEEDS = [[1, "1 s"], [2, "2 s"], [3, "3 s"], [5, "5 s"], [10, "10 s"], [30, "30 s"]];
@@ -739,7 +763,7 @@
       row("Click empty menu bar space", "Reveals or hides. Clicks that open a menu or hit an icon are ignored", toggle(() => H.empty_click, (v) => (H.empty_click = v))),
       row("Chevron in the menu bar", "Click reveals or hides, double-click reveals everything", toggle(() => H.chevron, (v) => (H.chevron = v))),
       row("Chevron style", null, select([["chevron", "Chevrons"], ["arrow", "Arrow"], ["dots", "Dots"], ["eye", "Eye"], ["line", "Line"], ["circle", "Circle"]], () => H.chevron_style, (v) => (H.chevron_style = v))),
-      note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘K find a menu bar app · ⌥⌘. open the dashboard")));
+      note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘K find a menu bar app · ⌥⌘. open the dashboard · ⌥⌘A keep awake on or off")));
     if (apps) {
       // Layout editor: drag app chips between the three sections (or use the arrow on a chip, or ← → on a focused chip).
       const LANES = [["visible", "Visible", "Always shown"], ["hidden", "Hidden", "Back on reveal"], ["always", "Always hidden", "Only on reveal all"]];
@@ -803,7 +827,7 @@
         num("CPU at or above", "0 = off", "cpu_above", 100, "%"),
         row("While these apps run", "Process names, comma separated", list(() => A.apps, (v) => (A.apps = v), "Xcode, Zoom")),
         row("On these Wi-Fi networks", "Reading the network name needs Location Services", list(() => A.wifi, (v) => (A.wifi = v), "Home, Office"))),
-      group("Shortcuts", note("Menu bar: Keep awake for… · Terminal: barwatch awake 30 · URL: barwatch://awake?minutes=30")),
+      group("Shortcuts", note("⌥⌘A starts or stops a session · Menu bar: Keep awake for…, or add the Keep awake module (a cup you click) · Terminal: barwatch awake 30 · URL: barwatch://awake?minutes=30")),
     ];
   }
 
@@ -911,7 +935,7 @@
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
         row("Dashboard material", "Liquid Glass (macOS 26 or later) and Frosted make the dashboard see-through, but use about 200 MB more graphics memory while it is open. Solid is lightest. Applies the next time the dashboard opens.", select([["solid", "Solid (lightest)"], ["glass", "Liquid Glass"], ["frosted", "Frosted"]], () => S.material || "solid", (v) => (S.material = v))),
-        row("Keep the dashboard ready after closing", "Opening it again within this time is instant. Then its memory is freed. Off is lightest", select([[0, "Off"], [5, "5 s"], [15, "15 s"], [30, "30 s"], [60, "1 min"]], () => S.ui_keep_s ?? 15, (v) => (S.ui_keep_s = v)))),
+        row("Keep the dashboard ready after closing", "Opening it again within this time is instant. Then its memory is freed. Off is lightest", select([[0, "Off"], [5, "5 s"], [15, "15 s"], [30, "30 s"], [60, "1 min"]], () => S.ui_keep_s ?? 5, (v) => (S.ui_keep_s = v)))),
       group("Monitoring",
         row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
         row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo"))),

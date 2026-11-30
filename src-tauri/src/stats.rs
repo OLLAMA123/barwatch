@@ -295,8 +295,8 @@ impl Sampler {
             }
         }
         self.session = (self.session.0 + down, self.session.1 + up);
-        self.usage.add(&history::local_date(history::unix_now()), down, up);
-        if self.usage_saved.elapsed().as_secs() >= 300 {
+        let new_day = self.usage.add(&history::local_date(history::unix_now()), down, up);
+        if new_day || self.usage_saved.elapsed().as_secs() >= 300 {
             let _ = self.usage.save(&self.usage_path);
             self.usage_saved = Instant::now();
         }
