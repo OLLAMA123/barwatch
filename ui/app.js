@@ -140,11 +140,13 @@
   const TABS = ["ov", "net", "proc", "tools"];
   const volEls = new Map();
 
+  const brandLogo = `<picture class="brand-logo"><source media="(prefers-color-scheme: dark)" srcset="logo-dark.png"><img src="logo.png" alt=""></picture>`;
+
   function buildPopover() {
     document.body.classList.remove("solid");
     document.documentElement.dataset.m = window.__MATERIAL || ""; // native backdrop: glass | frosted | solid
     root.innerHTML = `<div class="app">
-      <header class="hd"><img class="logo" src="logo.png" alt=""><div class="ttl"><b>Top Frame</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
+      <header class="hd">${brandLogo}<div class="ttl"><b>Top Frame</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
       <nav class="seg" id="tabs" role="tablist"><i class="thumb"></i>
         <button role="tab" data-t="ov" class="on">${icon("gauge")}Overview</button>
         <button role="tab" data-t="net">${icon("globe")}Network</button>
@@ -921,7 +923,7 @@
     login.addEventListener("change", async () => { const r = await call("autostart_set", { on: login.checked }); if (r && r.__error) { login.checked = !login.checked; flash("Could not change login item"); } else flash("Saved"); });
     const out = [];
     if (window.__WELCOME) {
-      const w = tpl(`<div class="hero-card"><div><h2>Welcome to Top Frame</h2><p>Your Mac, at a glance, in about 21 MB.</p><ol><li>CPU, memory and ping now live in your menu bar, top right.</li><li>Click any of them for the dashboard, right-click for the menu.</li><li>Nothing there? Allow Top Frame under <b>System Settings › Menu Bar</b>.</li></ol><div class="pill" data-r="act"></div></div><img src="logo.png" alt=""></div>`);
+      const w = tpl(`<div class="hero-card"><div><h2>Welcome to Top Frame</h2><p>Your Mac, at a glance, in about 21 MB.</p><ol><li>CPU, memory and ping now live in your menu bar, top right.</li><li>Click any of them for the dashboard, right-click for the menu.</li><li>Nothing there? Allow Top Frame under <b>System Settings › Menu Bar</b>.</li></ol><div class="pill" data-r="act"></div></div></div>`);
       const act = $("[data-r=act]", w);
       act.append(btn("Open Menu Bar settings", () => call("open_menubar_settings")), btn("Got it", async () => { await call("settings_set", { settings: S }); closeWindow(); }, "primary"));
       out.push(w);
@@ -954,7 +956,7 @@
     const apps = ok(hide) && hide.supported ? await call("running_apps") : null;
     ctxData = { auto, hide, apps, version: ok(dash) ? dash.version : "" };
 
-    const shell = tpl(`<div class="shell"><aside class="side"><div class="brand"><img src="logo.png" alt=""><div><b>Top Frame</b><span data-r="ver"></span></div></div><div data-r="nav" style="display:contents"></div></aside><div class="content" data-r="content"></div></div>`);
+    const shell = tpl(`<div class="shell"><aside class="side"><div class="brand">${brandLogo}<div><b>Top Frame</b><span data-r="ver"></span></div></div><div data-r="nav" style="display:contents"></div></aside><div class="content" data-r="content"></div></div>`);
     const r = refs(shell); set(r.ver, ctxData.version ? "Version " + ctxData.version : "");
     const show = (id) => {
       const [, title, , , , lead] = SECTIONS.find((s) => s[0] === id);

@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="src-tauri/icons/128x128@2x.png" width="112" alt="Top Frame icon">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src-tauri/icons/128x128@2x.png">
+    <img src="src-tauri/icons/dock-light.png" width="112" alt="Top Frame icon">
+  </picture>
 </p>
 
 <h1 align="center">Barwatch</h1>
@@ -59,7 +62,7 @@ macOS 26 and later also ask you to allow every app's menu bar items under **Syst
 
 **Trouble on another Mac?** "Top Frame is damaged" or "cannot be opened" means the download quarantine: use the install command above, or run `xattr -dr com.apple.quarantine "/Applications/Top Frame.app"`. No icons: allow Top Frame under System Settings › Menu Bar, and make room (a full menu bar hides the newest icons). Hiding other apps' icons needs macOS 27; everything else runs on macOS 12 or later, Apple silicon or Intel.
 
-Automatic updates replace the app in place, so an existing copy may still be named `Barwatch.app` in Finder. Run the installer above to switch to `Top Frame.app`.
+Automatic updates replace the app in place, so an existing copy may still be named `Barwatch.app` in Finder. Run the installer above to switch to `Top Frame.app`. If you move the app manually, toggle **Launch at login** off and back on to refresh its path.
 
 Optional, to set up or refresh the `barwatch` command in a terminal:
 

@@ -58,7 +58,15 @@ if ! mv "$staged/new.app" "$target"; then
   exit 1
 fi
 if [ "$target" != "$legacy" ] && is_our_app "$legacy"; then
-  rm -rf "$legacy"
+  login_agent="${HOME:-}/Library/LaunchAgents/Barwatch.plist"
+  if [ "$dest" = /Applications ] && [ -f "$login_agent" ] && [ ! -L "$login_agent" ] &&
+    [ "$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$login_agent" 2>/dev/null)" = "$legacy/Contents/MacOS/barwatch" ] &&
+    ! /usr/bin/plutil -replace ProgramArguments.0 -string "$target/Contents/MacOS/barwatch" "$login_agent"; then
+    echo "barwatch: kept the old app because its launch-at-login path could not be updated" >&2
+  else
+    rm -rf "$legacy"
+  fi
 fi
-echo "Installed $app_name $("$target/Contents/MacOS/barwatch" --version) in $dest"
+installed_version=$("$target/Contents/MacOS/barwatch" --version)
+echo "Installed $app_name ${installed_version#barwatch } in $dest"
 [ "${BARWATCH_NO_OPEN:-0}" = 1 ] || open "$target"

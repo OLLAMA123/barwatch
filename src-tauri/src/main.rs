@@ -10,6 +10,8 @@ mod alerts;
 mod app;
 mod bar;
 mod dns;
+#[cfg(target_os = "macos")]
+mod dock;
 mod fmt;
 mod hide;
 mod history;

@@ -83,7 +83,8 @@ button { cursor: pointer; }
 svg.ic { width: 1em; height: 1em; flex: none; }
 
 /* ---------- dashboard shell ---------- */
-.hd .logo, .side .brand img, .hero-card img { display: none; }
+.brand-logo { display: block; flex: none; width: 30px; height: 30px; }
+.brand-logo img { display: block; width: 100%; height: 100%; }
 #root { height: 100%; }
 .app { position: relative; height: 100%; display: flex; flex-direction: column; border-radius: 26px; overflow: hidden; background: var(--panel); box-shadow: var(--rim); }
 html[data-m=glass] .app, html[data-m=frosted] .app { background: var(--tint); }
@@ -92,7 +93,6 @@ html[data-m=solid], html[data-m=solid] body { background: var(--panel); }
 .app::before { content: ""; position: absolute; inset: 0; z-index: 0; border-radius: inherit; pointer-events: none; background: linear-gradient(180deg, var(--sheen), transparent 24%); }
 .app > * { position: relative; z-index: 1; }
 .hd { display: flex; align-items: center; gap: 11px; padding: 17px 18px 8px; }
-.hd .logo { width: 32px; height: 32px; border-radius: 9px; flex: none; box-shadow: 0 0 0 .5px rgba(255, 255, 255, .3), 0 3px 9px rgba(0, 0, 0, .28); }
 .hd .ttl { flex: 1; min-width: 0; line-height: 1.2; }
 .hd .ttl b { display: block; font-size: 15.5px; font-weight: 650; letter-spacing: -.012em; }
 .hd .ttl span { display: block; font-size: 11.5px; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -244,7 +244,7 @@ body.settings-body { background: var(--bg); }
 .shell { display: grid; grid-template-columns: 226px 1fr; gap: 10px; height: 100%; padding: 10px; }
 .side { padding: 16px 10px 12px; border-radius: 26px; background: var(--glass-solid); box-shadow: var(--rim), var(--lift); display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
 .side .brand { display: flex; align-items: center; gap: 11px; padding: 2px 8px 14px; }
-.side .brand img { width: 36px; height: 36px; border-radius: 10px; box-shadow: 0 0 0 .5px rgba(255, 255, 255, .3), 0 4px 12px rgba(0, 0, 0, .25); }
+.side .brand-logo { width: 34px; height: 34px; }
 .side .brand b { display: block; font-size: 15.5px; font-weight: 700; letter-spacing: -.012em; }
 .side .brand span { font-size: 11px; color: var(--fg2); }
 .nav { display: flex; align-items: center; gap: 10px; padding: 7px 11px 7px 8px; border: 0; border-radius: 99px; background: none; text-align: left; font-size: 13px; font-weight: 500; transition: background .2s, box-shadow .2s; }

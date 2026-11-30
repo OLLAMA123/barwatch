@@ -2,7 +2,7 @@
 
 ## 0.7.0
 
-- **Top Frame** is the new app name, with a black-and-white keycap icon. Existing settings, CLI commands, and Shortcuts links carry over.
+- **Top Frame** is the new app name, with a monochrome keycap icon that follows light and dark appearance. Existing settings, CLI commands, and Shortcuts links carry over.
 
 ## 0.6.1
 

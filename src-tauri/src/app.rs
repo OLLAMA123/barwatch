@@ -30,7 +30,7 @@ use tauri::{
     menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     AppHandle, Manager, RunEvent, Wry,
 };
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_autostart::ManagerExt;
 
 /// Hand freed heap pages back to the OS (macOS libmalloc).
 pub fn trim_heap() {
@@ -1347,9 +1347,12 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
             sync_mouse(&a, &cfg);
         });
     }
+    #[cfg(target_os = "macos")]
     if old.dock_icon != new.dock_icon {
-        #[cfg(target_os = "macos")]
         let _ = app.set_dock_visibility(new.dock_icon);
+        if new.dock_icon {
+            let _ = app.run_on_main_thread(crate::dock::watch);
+        }
     }
     if let Some(m) = st.menu.get() {
         let _ = m.pause.set_checked(new.paused);
@@ -1776,7 +1779,8 @@ pub fn run() {
     tauri::async_runtime::set(rt.handle().clone()); // `rt` lives until the process exits
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        // Preserve the existing launch-at-login registration across the app rename.
+        .plugin(tauri_plugin_autostart::Builder::new().app_name("Barwatch").build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1906,6 +1910,12 @@ pub fn run() {
         .expect("failed to build Top Frame");
 
     app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        RunEvent::Ready => {
+            if lock(&app.state::<AppState>().cfg).dock_icon {
+                crate::dock::watch();
+            }
+        }
         // Never quit just because no window is open.
         RunEvent::ExitRequested { api, code, .. } if code.is_none() => api.prevent_exit(),
         RunEvent::Exit => {
