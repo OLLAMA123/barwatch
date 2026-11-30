@@ -244,6 +244,130 @@ pub fn check_update(current: &str) -> Result<Update, String> {
     Ok(Update { newer: is_newer(&tag, current), url: v["html_url"].as_str().unwrap_or("").to_string(), latest: tag })
 }
 
+// ---------------------------------------------------------------- self-update
+
+/// The `.app` bundle this binary runs from, if it runs from one.
+pub fn own_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(std::path::Path::to_path_buf)
+}
+
+/// The SHA-256 the release lists for `name` (`shasum` format: hash, two spaces, file name).
+pub fn sum_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, file) = l.split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn plist_value(plist: &std::path::Path, key: &str) -> Option<String> {
+    let p = plist.to_str()?;
+    run_timeout("/usr/bin/plutil", &["-extract", key, "raw", "-o", "-", p], 10).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Installs the latest release over `bundle` when it is newer than `current`. `Ok(None)`: up to
+/// date. Nothing is touched unless the download matches the release's SHA-256, passes
+/// `codesign --verify`, and is Barwatch at the promised version; the old app is put back if the
+/// swap fails half way.
+pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<String>, String> {
+    use std::fs;
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let body = run_timeout("/usr/bin/curl", &["-q", "-fsSL", "-m", "15", "-H", "Accept: application/vnd.github+json", &url], 20)
+        .filter(|b| !b.is_empty())
+        .ok_or("could not reach GitHub")?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"].as_str().ok_or("unexpected reply from GitHub")?.to_string();
+    if !is_newer(&tag, current) {
+        return Ok(None);
+    }
+    let asset = |suffix: &str| {
+        v["assets"].as_array()?.iter().find_map(|a| {
+            let name = a["name"].as_str()?;
+            let url = a["browser_download_url"].as_str()?;
+            (name.ends_with(suffix) && url.starts_with(&format!("https://github.com/{REPO}/releases/download/")))
+                .then(|| (name.to_string(), url.to_string()))
+        })
+    };
+    let (zip_name, zip_url) = asset("-macOS.zip").ok_or("the release has no app download")?;
+    let (_, sums_url) = asset("SHA256SUMS.txt").ok_or("the release has no checksums")?;
+    if !zip_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return Err("unexpected download name".into());
+    }
+    let parent = bundle.parent().ok_or("unexpected app location")?;
+    let dir = std::env::temp_dir().join(format!("barwatch-update-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        let zip = dir.join(&zip_name);
+        let zip_s = zip.to_str().ok_or("unsupported temporary folder path")?;
+        let ok = |cmd: &str, args: &[&str]| {
+            Command::new(cmd)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !ok("/usr/bin/curl", &["-q", "-fsSL", "--proto", "=https", "-m", "600", "-o", zip_s, &zip_url]) {
+            return Err("the download failed".to_string());
+        }
+        let sums = run_timeout("/usr/bin/curl", &["-q", "-fsSL", "--proto", "=https", "-m", "30", &sums_url], 40).unwrap_or_default();
+        let want = sum_for(&sums, &zip_name).ok_or("the release lists no checksum for the download")?;
+        let got = run_timeout("/usr/bin/shasum", &["-a", "256", zip_s], 120)
+            .and_then(|o| o.split_whitespace().next().map(str::to_ascii_lowercase));
+        if got.as_deref() != Some(want.as_str()) {
+            return Err("the download does not match the release checksum".into());
+        }
+        let x = dir.join("x");
+        let x_s = x.to_str().ok_or("unsupported temporary folder path")?;
+        if !ok("/usr/bin/ditto", &["-x", "-k", zip_s, x_s]) {
+            return Err("could not unpack the download".into());
+        }
+        let new_app = x.join("Barwatch.app");
+        let new_s = new_app.to_str().ok_or("unexpected archive layout")?;
+        if !new_app.is_dir() || !ok("/usr/bin/codesign", &["--verify", "--deep", "--strict", new_s]) {
+            return Err("the downloaded app failed its signature check".into());
+        }
+        let plist = new_app.join("Contents/Info.plist");
+        let id = plist_value(&plist, "CFBundleIdentifier");
+        let ver = plist_value(&plist, "CFBundleShortVersionString");
+        let own_id = plist_value(&bundle.join("Contents/Info.plist"), "CFBundleIdentifier");
+        if id.is_none() || id != own_id || ver.as_deref() != Some(tag.trim_start_matches('v')) {
+            return Err("the download is not the expected Barwatch version".into());
+        }
+        // Swap in place, next to the old app (same volume, so the renames are atomic).
+        let (staged, old) = (parent.join(".Barwatch-update.app"), parent.join(".Barwatch-previous.app"));
+        let _ = fs::remove_dir_all(&staged);
+        let _ = fs::remove_dir_all(&old);
+        if !ok("/usr/bin/ditto", &[new_s, staged.to_str().ok_or("unsupported app location")?]) {
+            return Err(format!("cannot write to {} (install Barwatch somewhere you can write, like Applications)", parent.display()));
+        }
+        fs::rename(bundle, &old).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&staged, bundle) {
+            let _ = fs::rename(&old, bundle);
+            return Err(e.to_string());
+        }
+        let _ = fs::remove_dir_all(&old);
+        Ok(Some(tag.clone()))
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+/// Opens `bundle` again once this process has exited (after an update).
+pub fn relaunch_after_exit(bundle: &std::path::Path) {
+    let _ = Command::new("/bin/sh")
+        .args(["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"", "relaunch"])
+        .arg(std::process::id().to_string())
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 // ---------------------------------------------------------------- keep awake
 
 /// Prevents idle and display sleep for as long as the returned child lives. `-w` makes
@@ -493,6 +617,39 @@ pub fn process_running(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_checksums_are_matched_by_name() {
+        let h = "a".repeat(64);
+        let sums = format!("{h}  Barwatch-0.6.0-macOS.dmg\n{}  Barwatch-0.6.0-macOS.zip\n", "B".repeat(64));
+        assert_eq!(sum_for(&sums, "Barwatch-0.6.0-macOS.zip"), Some("b".repeat(64)));
+        assert_eq!(sum_for(&sums, "Barwatch-0.6.0-macOS.dmg"), Some(h));
+        assert_eq!(sum_for(&sums, "other.zip"), None);
+        assert_eq!(sum_for("xyz  Barwatch.zip", "Barwatch.zip"), None, "not a SHA-256");
+    }
+
+    /// Live end-to-end run against the real latest release, into a throwaway copy of an "old"
+    /// bundle: `cargo test -- --ignored --nocapture update_live`.
+    #[test]
+    #[ignore]
+    fn update_live() {
+        let dir = std::env::temp_dir().join(format!("bw-update-live-{}", std::process::id()));
+        let app = dir.join("Barwatch.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.github.ollama123.barwatch</string></dict></plist>"#,
+        )
+        .unwrap();
+        let r = update_bundle(&app, "0.0.1");
+        println!("{r:?}");
+        let tag = r.unwrap().expect("a newer release");
+        let ver = plist_value(&app.join("Contents/Info.plist"), "CFBundleShortVersionString").unwrap();
+        assert_eq!(ver, tag.trim_start_matches('v'));
+        assert!(app.join("Contents/MacOS/barwatch").exists());
+        assert!(!dir.join(".Barwatch-previous.app").exists() && !dir.join(".Barwatch-update.app").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn lid_hooks_are_checked_and_time_limited() {

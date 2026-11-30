@@ -49,13 +49,14 @@ Usage: barwatch [COMMAND]
   timer <minutes>     start a timer; `timer stop` cancels it
   lid [on|off|min]    arm the lid action (power off on lid close), for <min> minutes,
                       or: lid skip | lid cancel | lid status
+  update              install the latest release now (also automatic)
   status              print the current state as JSON
   quit                quit the menu bar app
 
 Also: barwatch://toggle, barwatch://reveal-all, barwatch://timer?minutes=25 ...
 ";
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 19] = [
     "toggle",
     "hide",
     "reveal",
@@ -70,6 +71,7 @@ const COMMANDS: [&str; 18] = [
     "awake",
     "timer",
     "lid",
+    "update",
     "status",
     "quit",
     "help",

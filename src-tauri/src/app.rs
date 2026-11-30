@@ -899,25 +899,47 @@ fn spawn_sampler(app: AppHandle) {
     let _ = app.state::<AppState>().sampler.set(handle.thread().clone());
 }
 
-/// Once a day (first after 90 s), when switched on: a notification for a newer release.
-fn spawn_update_check(app: &AppHandle) {
+/// Something an update restart would cut short.
+fn update_busy(st: &AppState) -> bool {
+    awake_on(st) || timer_left(st).is_some() || st.ui_open.load(Relaxed) > 0 || lock(&st.lid).pending.is_some()
+}
+
+/// Downloads and installs the latest release over this app, then restarts into it.
+async fn update_now(app: &AppHandle) -> Result<Option<String>, String> {
+    let bundle = tools::own_bundle().ok_or("Barwatch is not running from an app bundle")?;
+    let b2 = bundle.clone();
+    let installed = blocking(move || tools::update_bundle(&b2, env!("CARGO_PKG_VERSION"))).await??;
+    if let Some(tag) = &installed {
+        alerts::notify("Barwatch updated", &format!("Restarting with {tag}."));
+        tools::relaunch_after_exit(&bundle);
+        app.exit(0);
+    }
+    Ok(installed)
+}
+
+/// Automatic updates: first look 2 minutes after launch, then every 6 hours. A found update
+/// waits (re-checked hourly) while Barwatch is busy, so nothing running is cut short. The armed
+/// lid action and all settings survive the restart.
+fn spawn_updater(app: &AppHandle) {
     let a = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(90)).await;
+        tokio::time::sleep(Duration::from_secs(120)).await;
         let mut told = String::new();
         loop {
-            if lock(&a.state::<AppState>().cfg).update_check {
-                if let Ok(Ok(u)) = blocking(|| tools::check_update(env!("CARGO_PKG_VERSION"))).await {
-                    if u.newer && u.latest != told {
-                        alerts::notify(
-                            "Barwatch update available",
-                            &format!("{} is out. Settings › About › Check for updates opens the download.", u.latest),
-                        );
-                        told = u.latest;
+            let st = a.state::<AppState>();
+            let mut wait = 6 * 3600;
+            if lock(&st.cfg).update_check && tools::own_bundle().is_some() {
+                if update_busy(&st) {
+                    wait = 3600;
+                } else if let Err(e) = update_now(&a).await {
+                    // Say it once per problem, not every few hours.
+                    if e != told {
+                        alerts::notify("Barwatch could not update itself", &e);
+                        told = e;
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+            tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
 }
@@ -1472,6 +1494,12 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
                 _ => return Err("use: barwatch lid on|off|<minutes>|skip|cancel|status".into()),
             },
         },
+        "update" => {
+            return to_json(match update_now(app).await? {
+                Some(tag) => format!("updated to {tag}, restarting"),
+                None => format!("up to date ({})", env!("CARGO_PKG_VERSION")),
+            })
+        }
         "status" => {}
         other => return Err(format!("unknown action `{other}`")),
     }
@@ -1548,6 +1576,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             Ok(Value::Null)
         }
         "update_check" => to_json(blocking(|| tools::check_update(env!("CARGO_PKG_VERSION"))).await??),
+        "update_install" => to_json(update_now(app).await?.unwrap_or_else(|| "up to date".into())),
         "dns_info" => to_json(blocking(dns::info).await.unwrap_or_default()),
         "dns_set" => {
             let preset = str_arg(&args, "preset")?.to_string();
@@ -1800,7 +1829,7 @@ pub fn run() {
             handle.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
             rpc::serve(handle.clone());
             spawn_sampler(handle.clone());
-            spawn_update_check(&handle);
+            spawn_updater(&handle);
             #[cfg(target_os = "macos")]
             if cfg.dock_icon {
                 let _ = handle.set_dock_visibility(true);
