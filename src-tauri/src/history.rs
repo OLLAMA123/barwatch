@@ -34,13 +34,19 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
 
 // ---------------------------------------------------------------- usage
 
-/// Network bytes since local midnight.
+/// Network bytes since local midnight, plus the totals of up to 30 earlier days.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct Usage {
     pub date: String,
     pub down: u64,
     pub up: u64,
+    /// Earlier days, oldest first: (date, down, up).
+    pub days: Vec<(String, u64, u64)>,
 }
+
+/// Days of history kept.
+pub const USAGE_DAYS: usize = 30;
 
 impl Usage {
     pub fn load(path: &Path) -> Self {
@@ -49,13 +55,22 @@ impl Usage {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         write_json(path, self)
     }
-    /// Adds traffic; a new local day starts from zero.
-    pub fn add(&mut self, today: &str, down: u64, up: u64) {
-        if self.date != today {
-            *self = Usage { date: today.to_string(), down: 0, up: 0 };
+    /// Adds traffic; a new local day files the old one away and starts from zero. Returns
+    /// whether a new day began (the caller saves then).
+    pub fn add(&mut self, today: &str, down: u64, up: u64) -> bool {
+        let new_day = self.date != today;
+        if new_day {
+            if !self.date.is_empty() && self.down + self.up > 0 {
+                self.days.push((std::mem::take(&mut self.date), self.down, self.up));
+                let extra = self.days.len().saturating_sub(USAGE_DAYS);
+                self.days.drain(..extra);
+            }
+            self.date = today.to_string();
+            (self.down, self.up) = (0, 0);
         }
         self.down += down;
         self.up += up;
+        new_day
     }
 }
 
@@ -122,6 +137,22 @@ impl Outages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_keeps_thirty_days() {
+        let mut u = Usage::default();
+        assert!(u.add("2026-01-01", 5, 1));
+        assert!(!u.add("2026-01-01", 5, 1));
+        assert_eq!((u.down, u.up), (10, 2));
+        for d in 2..=40 {
+            u.add(&format!("2026-01-{d:02}"), 1, 1);
+        }
+        assert_eq!(u.days.len(), USAGE_DAYS);
+        assert_eq!(u.days.last().unwrap().0, "2026-01-39");
+        assert_eq!(u.date, "2026-01-40");
+        let old: Usage = serde_json::from_str(r#"{"date":"2026-01-01","down":1,"up":2}"#).unwrap();
+        assert!(old.days.is_empty(), "files from older versions still load");
+    }
 
     fn view(hist: &[Option<f32>]) -> ping::View {
         ping::View {

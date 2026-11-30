@@ -324,6 +324,24 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
                         disc(x + cx * S, mid, if big { 2.1 * S } else { 1.5 * S }, if big { 1.0 } else { 0.55 });
                     }
                 }
+                "cup" => {
+                    // Keep-awake mug: outlined when off, filled with steam when on.
+                    let body = rrect(x + 2.5 * S, mid - 6.0 * S, 10.0 * S, 10.5 * S, 2.2 * S);
+                    if *open {
+                        ink(1.0).setFill();
+                        body.fill();
+                        for sx in [5.0, 9.0] {
+                            stroke(&polyline(&[(x + sx * S, mid + 6.0 * S), (x + (sx + 1.0) * S, mid + 8.5 * S)]), 1.6, 0.8);
+                        }
+                    } else {
+                        stroke(&body, 2.0, 1.0);
+                    }
+                    let handle = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                        NSPoint::new(x + 10.5 * S, mid - 3.5 * S),
+                        NSSize::new(5.5 * S, 6.0 * S),
+                    ));
+                    stroke(&handle, 1.9, 1.0);
+                }
                 "line" => {
                     // A slim bar that leans when revealed.
                     let (top, bottom) = if *open { (12.5, 5.5) } else { (9.0, 9.0) };
@@ -523,7 +541,7 @@ mod tests {
 
     #[test]
     fn glyph_changes_with_state() {
-        for s in ["chevron", "arrow", "dots", "eye", "line", "circle"] {
+        for s in ["chevron", "arrow", "dots", "eye", "line", "circle", "cup"] {
             let (a, b) =
                 (compose(&[Part::Glyph { style: s.into(), open: false }]), compose(&[Part::Glyph { style: s.into(), open: true }]));
             assert_ne!(a.rgba, b.rgba, "{s}");

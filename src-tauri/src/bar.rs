@@ -31,7 +31,7 @@ const MAIN: &str = "main";
 /// The hide/reveal chevron.
 pub const CHEVRON: &str = "chevron";
 
-const LABELS: [(&str, &str); 11] = [
+const LABELS: [(&str, &str); 12] = [
     ("cpu", "CPU"),
     ("mem", "RAM"),
     ("gpu", "GPU"),
@@ -43,6 +43,7 @@ const LABELS: [(&str, &str); 11] = [
     ("wifi", "WI-FI"),
     ("clock", "TIME"),
     ("timer", "TIMER"),
+    ("awake", "AWAKE"),
 ];
 
 /// Everything besides the samples that a face can depend on.
@@ -54,6 +55,8 @@ pub struct Ctx {
     pub hide_open: bool,
     /// (label, `HH:MM`) of the clock module.
     pub clock: (String, String),
+    /// Keep awake: `None` off, `Some(None)` on until stopped, `Some(Some(s))` seconds left.
+    pub awake: Option<Option<u64>>,
 }
 
 /// What one status item shows: the widget parts and a plain-text description.
@@ -130,6 +133,16 @@ pub fn clock(cfg: &Settings) -> (String, String) {
 
 fn mmss(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Compact time left for the menu bar: `25m`, `1h05`.
+pub fn left_short(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    if m >= 60 {
+        format!("{}h{:02}", m / 60, m % 60)
+    } else {
+        format!("{m}m")
+    }
 }
 
 /// Widget parts and description for one module. A module with nothing to show yet reads `—`.
@@ -220,6 +233,19 @@ pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ct
             let (value, frac) = ctx.timer.map_or(("—".to_string(), 0.0), |(left, total)| (mmss(left), left as f32 / total.max(1) as f32));
             Face { parts: styled(style, block(cfg, label, value.clone(), "00:00"), &[], 1.0, frac), tip: format!("Timer {value}") }
         }
+        "awake" => {
+            let on = ctx.awake.is_some();
+            let mut parts = vec![Part::Glyph { style: "cup".into(), open: on }];
+            let tip = match ctx.awake {
+                None => "Keep awake is off. Click to keep the Mac awake".to_string(),
+                Some(None) => "Keeping the Mac awake until you stop it. Click to stop".to_string(),
+                Some(Some(left)) => {
+                    parts.push(Part::Value { text: left_short(left), reserve: "8h00" });
+                    format!("Keeping the Mac awake, {} left. Click to stop", left_short(left))
+                }
+            };
+            Face { parts, tip }
+        }
         CHEVRON => Face {
             parts: vec![Part::Glyph { style: cfg.hide.chevron_style.clone(), open: ctx.hide_open }],
             tip: "Reveal or hide menu bar icons".into(),
@@ -280,6 +306,8 @@ fn click_handler(module: String) -> impl Fn(&TrayIcon<Wry>, TrayIconEvent) + Sen
             TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } => {
                 if module == CHEVRON {
                     app::hide_toggle(app);
+                } else if module == "awake" {
+                    app::awake_toggle(app);
                 } else {
                     ui::open_at(app, rect, &module);
                 }
@@ -453,6 +481,18 @@ mod tests {
             let f = face(m, &cfg, &Snapshot::default(), &ping::View::default(), &ctx);
             assert!(f.parts.iter().any(|p| matches!(p, Part::Mini { value, .. } if value == "—")), "{m}: {:?}", f.parts);
         }
+    }
+
+    #[test]
+    fn keep_awake_face_follows_the_session() {
+        let (cfg, mut ctx) = (Settings::default(), Ctx::default());
+        assert_eq!(face("awake", &cfg, &snap(), &view(None), &ctx).parts, vec![Part::Glyph { style: "cup".into(), open: false }]);
+        ctx.awake = Some(None);
+        assert_eq!(face("awake", &cfg, &snap(), &view(None), &ctx).parts.len(), 1);
+        ctx.awake = Some(Some(3900));
+        let f = face("awake", &cfg, &snap(), &view(None), &ctx);
+        assert!(matches!(&f.parts[1], Part::Value { text, .. } if text == "1h05"), "{:?}", f.parts);
+        assert_eq!((left_short(59), left_short(1500)), ("1m".to_string(), "25m".to_string()));
     }
 
     #[test]

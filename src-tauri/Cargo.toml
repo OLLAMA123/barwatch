@@ -1,6 +1,6 @@
 [package]
 name = "barwatch"
-version = "0.5.0"
+version = "0.6.0"
 description = "One tiny menu bar app: hide icons, watch your network, monitor your Mac."
 authors = ["Barwatch contributors"]
 license = "GPL-3.0-or-later"

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- **Memory leak fixed**: every Wi-Fi reading (each second while the dashboard was open) left CoreWLAN request objects behind, because the sampler thread had no autorelease pool; a long-running Barwatch kept growing. Readings now reuse one Wi-Fi interface and run inside a pool (measured: 82 leaked objects in 24 s before, none after), and the tray hands freed memory back every 5 minutes. Idle footprint: about 14 MB.
+- **Lighter dashboard**: a closed dashboard now stays ready for 5 s instead of 15 s before its memory (about 65 MB of WebKit) is freed.
+- **Keep awake module**: add "Keep awake" to the menu bar (Settings › Menu bar): a cup that fills while the Mac is kept awake, shows the time left, and starts or stops a session on click. **⌥⌘A** does the same from anywhere.
+- **Data usage**: the Network tab shows today's traffic, a 7-day bar chart and totals; Barwatch now keeps 30 days of daily totals.
+- **Global shortcuts on every Mac**: ⌥⌘. (dashboard) and ⌥⌘A worked only where icon hiding is supported (macOS 27); they now work on every macOS version.
+- **GUI**: the floating Settings / Pause / Quit bar is solid and the content fades out above it instead of showing through; the memory card shows how much is available and the pressure once instead of twice.
+
 ## 0.5.0
 
 - **Lid action: password once, ever.** The power helper is now a small LaunchDaemon installed the first time you arm (one password), so arming never asks again, and "armed until stopped" survives restarts. It still runs only allow-listed commands, switches sleep back on at boot, when Barwatch quits or crashes, and can be removed from Settings › Lid action. Keep-awake-with-lid-closed uses it too.
