@@ -279,7 +279,8 @@ pub struct Settings {
     /// Seconds a closed dashboard stays ready (hidden) so opening it again is instant; then its
     /// process and memory are freed. 0 = free at once (lightest).
     pub ui_keep_s: u32,
-    /// Look for a new release once a day and notify when there is one.
+    /// Install new releases automatically: checked every 6 hours, installed while Barwatch is
+    /// idle (no keep-awake session, timer, lid countdown or open window), then restarted.
     pub update_check: bool,
     pub awake: AwakeSettings,
     pub lid: LidSettings,

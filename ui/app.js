@@ -573,7 +573,7 @@
       btn("Copy diagnostics", async () => { const r = await call("diagnostics"); mMsg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
       btn("Check for updates", async (b) => {
         b.disabled = true; mMsg.className = "msg"; mMsg.textContent = "Checking…"; const r = await call("update_check"); b.disabled = false;
-        if (ok(r)) { mMsg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer && r.url) mMsg.append(" ", btn("Open", () => call("open_url", { url: r.url }))); } else { mMsg.className = "msg err"; mMsg.textContent = errText(r); }
+        if (ok(r)) { mMsg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer) mMsg.append(" ", btn("Install now", async (b2) => { b2.disabled = true; mMsg.textContent = "Downloading and installing…"; const u = await call("update_install"); if (!ok(u)) { mMsg.className = "msg err"; mMsg.textContent = errText(u); } }, "primary")); } else { mMsg.className = "msg err"; mMsg.textContent = errText(r); }
       }),
     );
     more.append(mRow, mMsg);
@@ -906,7 +906,7 @@
     bar2.append(
       btn("Check for updates", async (b) => {
         b.disabled = true; msg.className = "msg"; msg.textContent = "Checking…"; const r = await call("update_check"); b.disabled = false;
-        if (ok(r)) { msg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer && r.url) msg.append(" ", btn("Open", () => call("open_url", { url: r.url }))); } else { msg.className = "msg err"; msg.textContent = errText(r); }
+        if (ok(r)) { msg.textContent = r.newer ? `New version ${r.latest} is available.` : `You are up to date (${r.latest}).`; if (r.newer) msg.append(" ", btn("Install now", async (b2) => { b2.disabled = true; msg.textContent = "Downloading and installing…"; const u = await call("update_install"); if (!ok(u)) { msg.className = "msg err"; msg.textContent = errText(u); } }, "primary")); } else { msg.className = "msg err"; msg.textContent = errText(r); }
       }, "primary"),
       btn("Copy diagnostics", async () => { const r = await call("diagnostics"); msg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
       btn("GitHub", () => call("open_url", { url: "https://github.com/OLLAMA123/barwatch" })),
@@ -930,7 +930,7 @@
       group("Start-up",
         row("Launch at login", null, login),
         row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v))),
-        row("Check for updates once a day", "A notification when a new version is out", toggle(() => S.update_check, (v) => (S.update_check = v)))),
+        row("Install updates automatically", "Checks every 6 hours and installs a new version while Barwatch is idle, then restarts it. Downloads are checked against the release's SHA-256 and signature", toggle(() => S.update_check, (v) => (S.update_check = v)))),
       group("Appearance",
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),

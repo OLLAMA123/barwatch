@@ -50,7 +50,7 @@ Easiest, on any Mac (also updates an existing install):
 curl -fsSL https://raw.githubusercontent.com/OLLAMA123/barwatch/main/scripts/install.sh | bash
 ```
 
-It downloads the latest release, checks its SHA-256, puts Barwatch in Applications, clears the download quarantine and opens it.
+It downloads the latest release, checks its SHA-256, puts Barwatch in Applications, clears the download quarantine and opens it. After that Barwatch keeps itself up to date: it checks every 6 hours and installs new versions on its own while you are not using it (Settings › General).
 
 Or download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.
 

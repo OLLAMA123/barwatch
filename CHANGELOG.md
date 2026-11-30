@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- **Automatic updates**: Barwatch now installs new releases by itself. It checks 2 minutes after launch and then every 6 hours; when a newer version is out it downloads the release zip, checks it against the release's SHA-256 and `codesign --verify`, makes sure it is Barwatch at the promised version, swaps it in place (the old app comes back if anything fails half way) and restarts. It waits while you use it (open window, keep-awake session, timer or lid countdown) and tries again hourly. On by default (Settings › General › Install updates automatically); `barwatch update` and "Install now" in About do it on demand.
+
 ## 0.6.0
 
 - **Memory leak fixed**: every Wi-Fi reading (each second while the dashboard was open) left CoreWLAN request objects behind, because the sampler thread had no autorelease pool; a long-running Barwatch kept growing. Readings now reuse one Wi-Fi interface and run inside a pool (measured: 82 leaked objects in 24 s before, none after), and the tray hands freed memory back every 5 minutes. Idle footprint: about 14 MB.
