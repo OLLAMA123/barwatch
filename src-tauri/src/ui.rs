@@ -433,7 +433,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
             let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())).initialization_script(&script);
             let w = if popover {
                 builder
-                    .title("Barwatch")
+                    .title("Top Frame")
                     .inner_size(POP_W, POP_H)
                     .resizable(false)
                     .decorations(false)
@@ -445,7 +445,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
             } else {
                 // The native file-drop handler would swallow the layout editor's in-page drag and drop.
                 builder
-                    .title("Barwatch")
+                    .title("Top Frame")
                     .inner_size(800.0, 600.0)
                     .min_inner_size(660.0, 460.0)
                     .center()
@@ -482,7 +482,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
             Ok(())
         })
         .build(crate::context())
-        .expect("failed to build the Barwatch UI");
+        .expect("failed to build the Top Frame UI");
     // The process ends when its only window closes.
     tauri_app.run(|_, _| {});
 }

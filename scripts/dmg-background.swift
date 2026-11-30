@@ -37,7 +37,7 @@ func render(scale: CGFloat, name: String) {
             .draw(fromCenter: NSPoint(x: cx, y: 200), radius: 0, toCenter: NSPoint(x: cx, y: 200), radius: 110, options: [])
     }
 
-    draw("Install Barwatch", size: 24, weight: .semibold, color: color(0.12, 0.12, 0.16), centerX: W / 2, y: 336)
+    draw("Install Top Frame", size: 24, weight: .semibold, color: color(0.12, 0.12, 0.16), centerX: W / 2, y: 336)
     draw("Drag it onto Applications", size: 13, weight: .regular, color: color(0.38, 0.38, 0.46), centerX: W / 2, y: 308)
 
     // Arrow between the two icons.

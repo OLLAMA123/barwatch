@@ -125,7 +125,7 @@ impl Engine {
 /// Shows a notification through the system. Fire and forget, never on the sampling path.
 pub fn notify(title: &str, body: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"Barwatch\" subtitle \"{}\"", esc(body), esc(title));
+    let script = format!("display notification \"{}\" with title \"Top Frame\" subtitle \"{}\"", esc(body), esc(title));
     let _ = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)

@@ -1,8 +1,8 @@
 # dmgbuild settings (https://dmgbuild.readthedocs.io). Needs no Finder session, so it works on CI.
-#   dmgbuild -s scripts/dmg-settings.py -D app=Barwatch.app -D background=dmg-bg.tiff -D volicon=icon.icns "Barwatch" out.dmg
+#   dmgbuild -s scripts/dmg-settings.py -D app="Top Frame.app" -D background=dmg-bg.tiff -D volicon=icon.icns "Top Frame" out.dmg
 import os
 
-app = defines.get("app", "Barwatch.app")  # noqa: F821 (`defines` is injected by dmgbuild)
+app = defines.get("app", "Top Frame.app")  # noqa: F821 (`defines` is injected by dmgbuild)
 name = os.path.basename(app)
 
 format = "UDZO"

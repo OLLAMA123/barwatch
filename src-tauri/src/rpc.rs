@@ -70,7 +70,7 @@ async fn handle(app: AppHandle, stream: UnixStream) -> io::Result<()> {
 /// Blocking client for the command line (`barwatch toggle`, ...). No async runtime needed.
 pub fn call_blocking(cmd: &str, args: Value) -> Result<Value, String> {
     use std::io::{BufRead, BufReader, Write};
-    let mut s = std::os::unix::net::UnixStream::connect(socket_path()).map_err(|_| "Barwatch is not running".to_string())?;
+    let mut s = std::os::unix::net::UnixStream::connect(socket_path()).map_err(|_| "Top Frame is not running".to_string())?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(180)));
     writeln!(s, "{}", json!({ "cmd": cmd, "args": args })).map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -84,10 +84,10 @@ pub fn call_blocking(cmd: &str, args: Value) -> Result<Value, String> {
 
 /// Client side, used by the UI process.
 pub async fn call(cmd: &str, args: Value) -> Result<Value, String> {
-    let io_err = |e: io::Error| format!("cannot reach the Barwatch menu bar process: {e}");
+    let io_err = |e: io::Error| format!("cannot reach the Top Frame menu bar process: {e}");
     let mut stream = timeout(Duration::from_secs(3), UnixStream::connect(socket_path()))
         .await
-        .map_err(|_| "the Barwatch menu bar process is not responding".to_string())?
+        .map_err(|_| "the Top Frame menu bar process is not responding".to_string())?
         .map_err(io_err)?;
     let req = json!({ "cmd": cmd, "args": args });
     stream.write_all(format!("{req}\n").as_bytes()).await.map_err(io_err)?;

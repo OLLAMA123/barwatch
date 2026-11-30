@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Barwatch",
-  "version": "0.6.1",
+  "productName": "Top Frame",
+  "version": "0.7.0",
   "identifier": "io.github.ollama123.barwatch",
   "build": {
     "frontendDist": "../ui"
@@ -19,7 +19,7 @@
     "targets": ["app", "dmg"],
     "category": "Utility",
     "shortDescription": "Hide menu bar icons, watch your network, monitor your Mac.",
-    "longDescription": "Barwatch merges the ideas of Dimble (a calm menu bar), PingBar (network and DNS monitoring) and Stats (system monitor) into one tiny Rust/Tauri menu bar app. No window is kept open: the UI is created on demand and freed when closed.",
+    "longDescription": "Top Frame merges the ideas of Dimble (a calm menu bar), PingBar (network and DNS monitoring) and Stats (system monitor) into one tiny Rust/Tauri menu bar app. No window is kept open: the UI is created on demand and freed when closed.",
     "copyright": "Copyright (c) Barwatch contributors. GPL-3.0-or-later.",
     "license": "GPL-3.0-or-later",
     "licenseFile": "../LICENSE",

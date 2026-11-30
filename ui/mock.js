@@ -32,7 +32,7 @@
   let awake = false, timer = null, hideMode = "all";
   const lid = { supported: true, helper: false, armed: false, armed_left: null, pending_left: null, skip_next: false, action: "power off", log: ["14:02:11  armed: closing the lid will power off", "14:05:40  lid closed: ignored, an external display is connected"] };
   const api = {
-    dash: () => ({ version: "0.3.0", paused: false, lid, awake, awake_left: awake ? 1500 : null, awake_trigger: false, awake_stats: [2, 5400], timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
+    dash: () => ({ version: "0.7.0", paused: false, lid, awake, awake_left: awake ? 1500 : null, awake_trigger: false, awake_stats: [2, 5400], timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
       outages: [{ start: Math.floor(Date.now() / 1000) - 7200, end: Math.floor(Date.now() / 1000) - 7100 }, { start: Math.floor(Date.now() / 1000) - 86400, end: Math.floor(Date.now() / 1000) - 86400 + 45 }],
       snap: {
       host: "MacBook-Pro", os: "macOS 27.2.1", uptime: 191000, cpu: H.cpu.at(-1), cpu_user: H.cpu.at(-1) * 0.7, cpu_system: H.cpu.at(-1) * 0.3, cpu_idle: 100 - H.cpu.at(-1),
@@ -58,7 +58,7 @@
     procs_stop: () => null,
     top_net: () => [{ name: "Google Chrome", pid: 5521, bps: 2.4e6 }, { name: "Dropbox", pid: 88, bps: 3.1e5 }], top_energy: () => [{ name: "Xcode", pid: 9921, power: 41.2 }, { name: "WindowServer", pid: 412, power: 12.8 }],
     smart: () => "Verified", traceroute: ({ host }) => [{ n: 1, ip: "192.168.1.1", ms: 2.4 }, { n: 2, ip: null, ms: null }, { n: 3, ip: host, ms: 14.1 }],
-    speed_test: () => ({ down_mbps: 412, up_mbps: 38, rpm: 1840, rtt_ms: 17 }), wifi_power: () => null, update_check: () => ({ latest: "v0.2.0", url: "https://github.com/OLLAMA123/barwatch", newer: false }),
+    speed_test: () => ({ down_mbps: 412, up_mbps: 38, rpm: 1840, rtt_ms: 17 }), wifi_power: () => null, update_check: () => ({ latest: "v0.7.0", url: "https://github.com/OLLAMA123/barwatch", newer: false }),
     dns_info: () => ({ servers: ["192.168.1.1"], service: "Wi-Fi", interface: "en0", presets: ["default", "cloudflare", "google", "quad9", "114dns", "dnscrypt-proxy"] }),
     dns_set: ({ preset }) => `DNS for Wi-Fi: ${preset}`, dns_set_custom: ({ servers }) => `DNS for Wi-Fi: ${servers}`, dns_flush: () => "DNS cache flushed",
     hide_status: () => ({ supported: true, active: false, mode: hideMode, backend: "assessment", note: "Experimental: hides the menu bar items of apps you do not keep visible. Uses a private macOS 27 API (same approach as Dimble)." }),
@@ -67,7 +67,7 @@
     lid_status: () => lid, lid_arm: ({ minutes }) => Object.assign(lid, { armed: true, armed_left: minutes ? minutes * 60 : null }), lid_disarm: () => Object.assign(lid, { armed: false, armed_left: null, pending_left: null }),
     lid_skip: ({ on }) => Object.assign(lid, { skip_next: on }), lid_cancel: () => Object.assign(lid, { pending_left: null }), lid_hook_test: () => "The script finished in 0.2 s.", lid_helper_install: () => Object.assign(lid, { helper: true }), lid_helper_remove: () => Object.assign(lid, { helper: false, armed: false }), menubar_restart: () => "Restarted", update_install: () => "up to date", usage_history: () => [["2026-11-24", 3.1e9, 4e8], ["2026-11-25", 5.2e9, 6e8], ["2026-11-26", 1.4e9, 2e8], ["2026-11-27", 8.8e9, 1.2e9], ["2026-11-28", 2.2e9, 3e8], ["2026-11-29", 6.1e9, 9e8]],
     awake_set: ({ on }) => (awake = on), awake_start: () => (awake = true), timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
-    icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Barwatch 0.2.0\nmacOS 27.2.1",
+    icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Top Frame 0.7.0\nmacOS 27.2.1",
     autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
   };
   window.__TAURI__ = { core: { invoke: async (name, a) => { const { cmd, args } = a || {}; return api[cmd || name] ? api[cmd || name](args || {}) : null; } } };

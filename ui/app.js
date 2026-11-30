@@ -140,11 +140,13 @@
   const TABS = ["ov", "net", "proc", "tools"];
   const volEls = new Map();
 
+  const brandLogo = `<picture class="brand-logo"><source media="(prefers-color-scheme: dark)" srcset="logo-dark.png"><img src="logo.png" alt=""></picture>`;
+
   function buildPopover() {
     document.body.classList.remove("solid");
     document.documentElement.dataset.m = window.__MATERIAL || ""; // native backdrop: glass | frosted | solid
     root.innerHTML = `<div class="app">
-      <header class="hd"><img class="logo" src="logo.png" alt=""><div class="ttl"><b>Barwatch</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
+      <header class="hd">${brandLogo}<div class="ttl"><b>Top Frame</b><span id="sub">Starting…</span></div><div class="status off" id="status"><i></i><span id="status-txt">…</span></div></header>
       <nav class="seg" id="tabs" role="tablist"><i class="thumb"></i>
         <button role="tab" data-t="ov" class="on">${icon("gauge")}Overview</button>
         <button role="tab" data-t="net">${icon("globe")}Network</button>
@@ -568,7 +570,7 @@
     };
     tools.hide.append(tools.hideInfo, hRow, hFind, hList);
 
-    const more = card("Barwatch", "info", "--misc-a", "--misc-b"), mMsg = el("div", "msg"), mRow = el("div", "pill");
+    const more = card("Top Frame", "info", "--misc-a", "--misc-b"), mMsg = el("div", "msg"), mRow = el("div", "pill");
     mRow.append(
       btn("Copy diagnostics", async () => { const r = await call("diagnostics"); mMsg.textContent = ok(r) && (await copyText(r)) ? "Copied" : "Could not copy"; }),
       btn("Check for updates", async (b) => {
@@ -654,7 +656,7 @@
     ["lid", "Lid action", "laptop", "--bad", "--disk-b", "Power off or restart when you close the lid, like Lidkill. Armed by hand, for a while or until you stop it."],
     ["hide", "Hide icons", "eyeoff", "--gpu-a", "--gpu-b", "Tuck menu bar icons away until you ask for them."],
     ["backup", "Backup", "archive", "--net-a", "--net-b", "Export, import or reset every setting."],
-    ["about", "About", "info", "--mem-a", "--mem-b", "Version, updates and how to script Barwatch."],
+    ["about", "About", "info", "--mem-a", "--mem-b", "Version, updates and how to script Top Frame."],
   ];
   let S = null, saveTimer = null, ctxData = {};
 
@@ -815,7 +817,7 @@
         row("Keep running with the lid closed", "For sessions you start. Asks for your password once per session; sleep comes back on its own when the session ends", toggle(() => A.lid, (v) => (A.lid = v))),
         row("Default session length", "Used by the menu switch, barwatch awake and the launch option", select([[0, "Until stopped"], [30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [480, "8 h"]], () => A.default_minutes || 0, (v) => (A.default_minutes = v))),
         row("When a timed session ends", null, select([["none", "Do nothing"], ["display", "Sleep the display"], ["sleep", "Sleep the Mac"]], () => A.end_action || "none", (v) => (A.end_action = v))),
-        row("Start a session when Barwatch starts", null, toggle(() => A.start_at_launch, (v) => (A.start_at_launch = v))),
+        row("Start a session when Top Frame starts", null, toggle(() => A.start_at_launch, (v) => (A.start_at_launch = v))),
         row("Notify when a session starts or ends", null, toggle(() => A.notify, (v) => (A.notify = v))),
         num("End on low battery", "On battery at or below this level. 0 = never", "low_battery", 90, "%"),
         num("End when the CPU is hotter than", "Protects a closed Mac in a bag. 0 = never, else 50-110", "max_temp_c", 110, "°C")),
@@ -865,7 +867,7 @@
       group("Only when",
         row("Power source", null, select([["any", "Always"], ["battery", "On battery only"], ["ac", "On the power adapter only"]], () => L.when, (v) => (L.when = v))),
         row("Ignore with an external display", "Closing the lid at a desk then keeps the Mac running", toggle(() => L.ignore_external, (v) => (L.ignore_external = v))),
-        row("Arm when Barwatch starts", "Even if you disarmed it last time", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
+        row("Arm when Top Frame starts", "Even if you disarmed it last time", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
       group("Hook script (advanced)",
         note("Runs a script of yours right before the action, for example to save work or send a message. It runs as you, never as administrator, with no arguments; it gets BARWATCH_LID_ACTION (and LIDKILL_MODE) and is stopped at the time limit. The action follows either way. It must belong to you and other users must not be able to change it. Not run in a dry run. Off unless you switch it on."),
         row("Run a script before the action", null, toggle(() => L.hook_enabled, (v) => (L.hook_enabled = v))),
@@ -883,7 +885,7 @@
     ];
     box.append(...controls());
     return [
-      group("Status", info, ctl, hMsg, helper, note("While armed, sleep is off so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Barwatch. Armed until you stop it stays armed across restarts; timed arms do not.")),
+      group("Status", info, ctl, hMsg, helper, note("While armed, sleep is off so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Top Frame. Armed until you stop it stays armed across restarts; timed arms do not.")),
       box,
       group("Activity", log, note("Shortcuts: menu bar › Lid Action · Terminal: barwatch lid on | lid 60 | lid off | lid skip")),
     ];
@@ -895,7 +897,7 @@
     bar2.append(
       btn("Export", async () => { const r = await call("settings_export"); if (ok(r)) { ta.value = r; msg.textContent = (await copyText(r)) ? "Copied to the clipboard" : "Select and copy the text"; } }),
       btn("Import", async () => { const r = await call("settings_import", { json: ta.value }); if (ok(r)) { msg.className = "msg"; msg.textContent = "Imported."; S = r; } else { msg.className = "msg err"; msg.textContent = errText(r); } }),
-      btn("Reset to defaults", async () => { if (!confirm("Reset every Barwatch setting?")) return; const r = await call("settings_reset"); if (ok(r)) { S = r; msg.textContent = "Reset to defaults."; } else msg.textContent = errText(r); }, "danger"),
+      btn("Reset to defaults", async () => { if (!confirm("Reset every Top Frame setting?")) return; const r = await call("settings_reset"); if (ok(r)) { S = r; msg.textContent = "Reset to defaults."; } else msg.textContent = errText(r); }, "danger"),
     );
     wrap.append(ta, bar2, msg);
     return [group("Settings file", wrap)];
@@ -912,7 +914,7 @@
       btn("GitHub", () => call("open_url", { url: "https://github.com/OLLAMA123/barwatch" })),
     );
     const cli = el("pre", "cli", "barwatch toggle · reveal-all · hide · open · awake · timer 25 · status\nopen barwatch://toggle    open barwatch://timer?minutes=25");
-    const about = group("Barwatch " + (ctxData.version || ""), row("One tiny menu bar app", "Hide icons, watch your network, monitor your Mac. GPL-3.0-or-later.", null), (() => { const w = el("div", "set col"); w.append(bar2, msg); return w; })());
+    const about = group("Top Frame " + (ctxData.version || ""), row("One tiny menu bar app", "Hide icons, watch your network, monitor your Mac. GPL-3.0-or-later.", null), (() => { const w = el("div", "set col"); w.append(bar2, msg); return w; })());
     return [about, group("Scripting", row("Command line and URLs", "Bind them to Shortcuts, Raycast or BetterTouchTool.", null), (() => { const w = el("div", "set col"); w.append(cli); return w; })())];
   }
 
@@ -921,7 +923,7 @@
     login.addEventListener("change", async () => { const r = await call("autostart_set", { on: login.checked }); if (r && r.__error) { login.checked = !login.checked; flash("Could not change login item"); } else flash("Saved"); });
     const out = [];
     if (window.__WELCOME) {
-      const w = tpl(`<div class="hero-card"><div><h2>Welcome to Barwatch</h2><p>Your Mac, at a glance, in about 21 MB.</p><ol><li>CPU, memory and ping now live in your menu bar, top right.</li><li>Click any of them for the dashboard, right-click for the menu.</li><li>Nothing there? Allow Barwatch under <b>System Settings › Menu Bar</b>.</li></ol><div class="pill" data-r="act"></div></div><img src="logo.png" alt=""></div>`);
+      const w = tpl(`<div class="hero-card"><div><h2>Welcome to Top Frame</h2><p>Your Mac, at a glance, in about 21 MB.</p><ol><li>CPU, memory and ping now live in your menu bar, top right.</li><li>Click any of them for the dashboard, right-click for the menu.</li><li>Nothing there? Allow Top Frame under <b>System Settings › Menu Bar</b>.</li></ol><div class="pill" data-r="act"></div></div></div>`);
       const act = $("[data-r=act]", w);
       act.append(btn("Open Menu Bar settings", () => call("open_menubar_settings")), btn("Got it", async () => { await call("settings_set", { settings: S }); closeWindow(); }, "primary"));
       out.push(w);
@@ -929,8 +931,8 @@
     out.push(
       group("Start-up",
         row("Launch at login", null, login),
-        row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v))),
-        row("Install updates automatically", "Checks every 6 hours and installs a new version while Barwatch is idle, then restarts it. Downloads are checked against the release's SHA-256 and signature", toggle(() => S.update_check, (v) => (S.update_check = v)))),
+        row("Show in the Dock", "Top Frame is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v))),
+        row("Install updates automatically", "Checks every 6 hours and installs a new version while Top Frame is idle, then restarts it. Downloads are checked against the release's SHA-256 and signature", toggle(() => S.update_check, (v) => (S.update_check = v)))),
       group("Appearance",
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
@@ -954,7 +956,7 @@
     const apps = ok(hide) && hide.supported ? await call("running_apps") : null;
     ctxData = { auto, hide, apps, version: ok(dash) ? dash.version : "" };
 
-    const shell = tpl(`<div class="shell"><aside class="side"><div class="brand"><img src="logo.png" alt=""><div><b>Barwatch</b><span data-r="ver"></span></div></div><div data-r="nav" style="display:contents"></div></aside><div class="content" data-r="content"></div></div>`);
+    const shell = tpl(`<div class="shell"><aside class="side"><div class="brand">${brandLogo}<div><b>Top Frame</b><span data-r="ver"></span></div></div><div data-r="nav" style="display:contents"></div></aside><div class="content" data-r="content"></div></div>`);
     const r = refs(shell); set(r.ver, ctxData.version ? "Version " + ctxData.version : "");
     const show = (id) => {
       const [, title, , , , lead] = SECTIONS.find((s) => s[0] === id);
