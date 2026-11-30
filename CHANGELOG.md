@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+- **Lid action: password once, ever.** The power helper is now a small LaunchDaemon installed the first time you arm (one password), so arming never asks again, and "armed until stopped" survives restarts. It still runs only allow-listed commands, switches sleep back on at boot, when Barwatch quits or crashes, and can be removed from Settings › Lid action. Keep-awake-with-lid-closed uses it too.
+- **Menu bar (Dimble parity)**: layout editor with app icons and drag and drop between Visible / Hidden / Always hidden; middle click in the menu bar reveals or hides; optional click on empty menu bar space; ⌥⌘K opens a type-to-find list of menu bar apps that reveals the one you pick; two new chevron styles (Line, Circle); "Restart menu bar" applies a new icon spacing to the system's icons.
+- **HTTP(S) probes**: an `https://` (or `http://`) address in Ping hosts is measured as the time to the first byte of a HEAD reply, at most every 5 s; 5xx replies count as down. URLs used to be pinged as plain hosts.
+- **Faster dashboard**: a closed dashboard stays ready (hidden) for 15 s by default, so opening it again is instant, then its memory is freed (Settings › General, Off is lightest). The first data and the settings now load in parallel.
+- **More accurate memory**: the Processes tab shows each app's physical footprint, like Activity Monitor's Memory column, instead of resident size, which counts shared framework pages and read several times too high.
+- **Lighter**: the tray process hands freed heap pages back to macOS every 10 minutes.
+- **Updates**: a daily check notifies you of a new release (Settings › General); `scripts/install.sh` installs or updates Barwatch on any Mac in one line, verifying the download.
+
 ## 0.4.0
 
 - **Lid hook script** (off by default): Settings › Lid action › Hook script runs a script of yours right before the lid action, as you (never as administrator), with no shell or arguments, a 1-30 s limit that stops its whole process group, and checks before every run that it belongs to you and nobody else can change it or swap it. "Run script now" tries it without powering anything off.

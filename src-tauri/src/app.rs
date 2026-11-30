@@ -77,6 +77,10 @@ pub struct AppState {
     pub closed_at: AtomicU64,
     pub trim_in: AtomicU32,
     pub pop_pid: Mutex<Option<u32>>,
+    /// The dashboard process is alive but hidden, ready to be shown again.
+    pub pop_hidden: AtomicBool,
+    /// What a hidden dashboard should show when it comes back: (anchor, module to focus).
+    pub ui_req: Mutex<Option<ui::Reopen>>,
     pub set_pid: Mutex<Option<u32>>,
     sampler: OnceLock<thread::Thread>,
     pub procs: Mutex<Option<stats::Procs>>,
@@ -89,8 +93,8 @@ pub struct AppState {
     awake: Mutex<Option<Child>>,
     awake_rt: Mutex<AwakeRt>,
     lid: Mutex<LidRt>,
-    /// Last sleep state sent to the root power helper (`None`: unknown, send again).
-    nosleep: Mutex<Option<bool>>,
+    /// Last sleep state sent to the power helper, and when (`None`: unknown, send again).
+    nosleep: Mutex<Option<(bool, Instant)>>,
     helper_starting: AtomicBool,
     alerts: Mutex<alerts::Engine>,
     outages: Mutex<history::Outages>,
@@ -278,47 +282,62 @@ fn want_nosleep(st: &AppState) -> bool {
         }
 }
 
-/// Brings `pmset disablesleep` in line with `want_nosleep` through the root power helper,
-/// starting the helper (one password dialog, on its own thread) the first time it is needed.
-/// Cheap when nothing changed, so the sampler calls it every tick.
+/// Brings `pmset disablesleep` in line with `want_nosleep` through the power helper. The first
+/// time it is ever needed the helper is installed (one password dialog, on its own thread); after
+/// that it starts with the Mac and nothing asks again. Cheap when nothing changed, so the sampler
+/// calls it every tick; while sleep should stay off it repeats itself every 30 s, so a helper
+/// that restarted (and so switched sleep back on) catches up. The helper ignores repeats.
 fn sync_nosleep(app: &AppHandle) {
     let st = app.state::<AppState>();
-    let want = want_nosleep(&st);
-    if *lock(&st.nosleep) == Some(want) || st.helper_starting.load(Relaxed) {
+    if st.helper_starting.load(Relaxed) {
         return;
     }
-    if tools::helper_send(if want { "nosleep" } else { "sleep" }) || !want {
-        // No helper and nothing to switch off: sleep is already normal.
-        *lock(&st.nosleep) = Some(want);
-        return;
+    let want = want_nosleep(&st);
+    {
+        let mut last = lock(&st.nosleep);
+        let due = last.is_none_or(|(w, t)| w != want || want && t.elapsed() >= Duration::from_secs(30));
+        if !due {
+            return;
+        }
+        let cmd = if want { format!("nosleep {}", std::process::id()) } else { "sleep".to_string() };
+        if tools::helper_send(&cmd) || !want {
+            // Nothing listening and nothing to switch off: sleep is already normal.
+            *last = Some((want, Instant::now()));
+            return;
+        }
+    }
+    if tools::helper_installed() {
+        return; // installed but restarting: launchd brings it back, the next tick retries
     }
     st.helper_starting.store(true, Relaxed);
     let a = app.clone();
     thread::spawn(move || {
         let st = a.state::<AppState>();
-        match tools::helper_start(std::process::id()) {
-            Ok(()) => {
-                // The helper opens its pipe a moment after the dialog closes.
-                for _ in 0..30 {
-                    if tools::helper_send("ping") {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                }
-                *lock(&st.nosleep) = None;
+        if let Err(e) = tools::helper_install() {
+            if std::mem::take(&mut lock(&st.lid).armed) {
+                lid_log(&st, format!("not armed: {e}"));
+                lid_save_armed(&st, false);
+                sync_lid_menu(&st, true);
             }
-            Err(e) => {
-                if std::mem::take(&mut lock(&st.lid).armed) {
-                    lid_log(&st, "not armed: no administrator password");
-                    sync_lid_menu(&st, true);
-                }
-                lock(&st.awake_rt).lid_refused = true;
-                alerts::notify("Sleep was not changed", &format!("Closing the lid sleeps the Mac as usual ({e})."));
-            }
+            lock(&st.awake_rt).lid_refused = true;
+            alerts::notify("Sleep was not changed", &format!("Closing the lid sleeps the Mac as usual ({e})."));
+        } else {
+            lid_log(&st, "power helper installed: no more password prompts");
         }
+        *lock(&st.nosleep) = None;
         st.helper_starting.store(false, Relaxed);
         sync_nosleep(&a);
     });
+}
+
+/// Remembers whether the lid action is armed, so it comes back armed after a restart.
+fn lid_save_armed(st: &AppState, on: bool) {
+    let mut g = lock(&st.cfg);
+    if g.lid.armed != on {
+        let c = Arc::make_mut(&mut g);
+        c.lid.armed = on;
+        let _ = c.save(&st.cfg_path);
+    }
 }
 
 fn awake_lid_toggle(app: &AppHandle) {
@@ -450,8 +469,8 @@ fn lid_power(st: &AppState, cfg: &LidSettings) {
     if tools::helper_send(&cfg.action) {
         lid_log(st, format!("{name} now"));
     } else {
-        lid_log(st, format!("could not {name}: the power helper is not running"));
-        alerts::notify("Lid action failed", "The power helper is not running. Arm again to restart it.");
+        lid_log(st, format!("could not {name}: the power helper did not answer"));
+        alerts::notify("Lid action failed", "The power helper did not answer. Reinstall it in Settings › Lid action.");
     }
 }
 
@@ -538,6 +557,8 @@ fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
         rt.armed = true;
         rt.until = secs.map(|s| Instant::now() + Duration::from_secs(s));
     }
+    // Armed until stopped survives restarts; a timed arm does not.
+    lid_save_armed(&st, secs.is_none());
     let action = lock(&st.cfg).lid.action.clone();
     lid_log(
         &st,
@@ -566,6 +587,7 @@ fn lid_disarm(app: &AppHandle, why: &str) {
         rt.pending = None;
         rt.gen += 1;
     }
+    lid_save_armed(&st, false);
     lid_log(&st, format!("disarmed ({why})"));
     sync_lid_menu(&st, true);
     sync_nosleep(app);
@@ -604,6 +626,8 @@ fn lid_tick(app: &AppHandle, st: &AppState) {
 #[derive(Serialize)]
 struct LidView {
     supported: bool,
+    /// The power helper is installed: arming needs no password.
+    helper: bool,
     armed: bool,
     armed_left: Option<u64>,
     pending_left: Option<u64>,
@@ -617,6 +641,7 @@ fn lid_view(st: &AppState) -> LidView {
     let rt = lock(&st.lid);
     LidView {
         supported: lid::has_lid(),
+        helper: tools::helper_installed(),
         armed: rt.armed,
         armed_left: rt.until.map(secs_until),
         pending_left: rt.pending.map(secs_until),
@@ -791,7 +816,7 @@ fn spawn_sampler(app: AppHandle) {
             let st = a.state::<AppState>();
             let mut sampler = stats::Sampler::new(&st.data_dir.join("usage.json"));
             let debug = std::env::var_os("BARWATCH_DEBUG").is_some();
-            let (mut n, mut prev_captive) = (0u32, String::new());
+            let (mut n, mut prev_captive, mut trimmed) = (0u32, String::new(), Instant::now());
             loop {
                 n += 1;
                 if debug && n % 5 == 3 {
@@ -844,6 +869,11 @@ fn spawn_sampler(app: AppHandle) {
                     let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg) };
                     refresh(&a, &st, &cfg, snap, view, ctx);
                 }
+                // Long-running processes slowly collect freed-but-kept heap pages; hand them back.
+                if trimmed.elapsed() >= Duration::from_secs(600) {
+                    trimmed = Instant::now();
+                    trim_heap();
+                }
                 match st.trim_in.load(Relaxed) {
                     0 => {}
                     1 => {
@@ -859,6 +889,29 @@ fn spawn_sampler(app: AppHandle) {
         })
         .expect("spawn sampler");
     let _ = app.state::<AppState>().sampler.set(handle.thread().clone());
+}
+
+/// Once a day (first after 90 s), when switched on: a notification for a newer release.
+fn spawn_update_check(app: &AppHandle) {
+    let a = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        let mut told = String::new();
+        loop {
+            if lock(&a.state::<AppState>().cfg).update_check {
+                if let Ok(Ok(u)) = blocking(|| tools::check_update(env!("CARGO_PKG_VERSION"))).await {
+                    if u.newer && u.latest != told {
+                        alerts::notify(
+                            "Barwatch update available",
+                            &format!("{} is out. Settings › About › Check for updates opens the download.", u.latest),
+                        );
+                        told = u.latest;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+        }
+    });
 }
 
 // ------------------------------------------------------------------ native menu
@@ -1148,13 +1201,24 @@ fn on_mouse(app: &AppHandle, ev: mouse::Event) {
             st.hover_gen.fetch_add(1, Relaxed);
         }
         mouse::Event::ClickAway if cfg.click_away && hide::mode() != hide::Mode::Hidden => hide_to(app, hide::Mode::Hidden),
+        mouse::Event::MiddleClick if cfg.middle_click => hide_toggle(app),
+        mouse::Event::BarClick(x, y) if cfg.empty_click => {
+            let a = app.clone();
+            // App menus open on click: look a moment later, so a click that opened one is not "empty".
+            let _ = thread::Builder::new().name("bw-barclick".into()).stack_size(256 << 10).spawn(move || {
+                thread::sleep(Duration::from_millis(220));
+                if mouse::empty_space((x, y), &mouse::windows()) {
+                    hide_toggle(&a);
+                }
+            });
+        }
         _ => {}
     }
 }
 
 /// Installs or removes the global mouse monitor to match the settings. Main thread only.
 fn sync_mouse(app: &AppHandle, cfg: &HideSettings) {
-    if hide::supported() && cfg.enabled && (cfg.hover || cfg.click_away) {
+    if hide::supported() && cfg.enabled && (cfg.hover || cfg.click_away || cfg.middle_click || cfg.empty_click) {
         let a = app.clone();
         let ok = mouse::install(move |ev| on_mouse(&a, ev));
         debug(&format!("mouse monitor installed: {ok}"));
@@ -1210,6 +1274,8 @@ fn restart_ping(st: &AppState, cfg: &Settings) {
 fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<Settings, String> {
     let mut new = settings;
     new.sanitize();
+    // Arming is runtime state: a settings page opened earlier must not overwrite it.
+    new.lid.armed = lock(&st.cfg).lid.armed;
     new.save(&st.cfg_path).map_err(|e| e.to_string())?;
     let old = std::mem::replace(&mut *lock(&st.cfg), Arc::new(new.clone()));
     let ping_changed = old.ping_hosts != new.ping_hosts
@@ -1523,7 +1589,15 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             let mode = if bool_arg(&args, "on")? { "hidden" } else { "all" };
             Box::pin(dispatch(app, "hide_mode", json!({ "mode": mode }))).await
         }
-        "running_apps" => to_json(hide::running_apps()),
+        // Icons are drawn with AppKit, so on the main thread.
+        "running_apps" => to_json(on_main(app, || hide::running_apps(true)).await.ok_or("timed out reading the running apps")?),
+        // Restarts the system's own menu bar items so a new icon spacing shows at once.
+        "menubar_restart" => {
+            blocking(|| std::process::Command::new("/usr/bin/killall").args(["ControlCenter", "SystemUIServer"]).status())
+                .await?
+                .map_err(|e| e.to_string())?;
+            to_json("Restarted the system's menu bar items. Other apps pick up the spacing when they restart.")
+        }
         "proc_quit" => {
             let pid = args.get("pid").and_then(Value::as_i64).ok_or("missing pid")?;
             if pid <= 1 || pid == i64::from(std::process::id()) {
@@ -1545,6 +1619,22 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             awake_start(app, (m > 0).then_some(m * 60), false);
             to_json(awake_on(&st))
         }
+        // The dashboard process reports when it hides (kept ready) and shows again.
+        "ui_state" => {
+            let shown = bool_arg(&args, "shown")?;
+            let was_hidden = st.pop_hidden.swap(!shown, Relaxed);
+            if shown && was_hidden {
+                st.ui_open.fetch_add(1, Relaxed);
+            } else if !shown && !was_hidden {
+                st.ui_open.fetch_sub(1, Relaxed);
+                st.closed_at.store(st.now_ms(), Relaxed);
+                *lock(&st.procs) = None;
+                st.trim_in.store(3, Relaxed);
+            }
+            st.wake();
+            Ok(Value::Null)
+        }
+        "ui_take" => to_json(lock(&st.ui_req).take()),
         "lid_status" => to_json(lid_view(&st)),
         "lid_arm" => {
             let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(10_080);
@@ -1561,6 +1651,20 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         }
         "lid_cancel" => {
             lid_cancel(app);
+            to_json(lid_view(&st))
+        }
+        "lid_helper_install" => {
+            blocking(tools::helper_install).await??;
+            lid_log(&st, "power helper installed: no more password prompts");
+            *lock(&st.nosleep) = None;
+            sync_nosleep(app);
+            to_json(lid_view(&st))
+        }
+        "lid_helper_remove" => {
+            lid_disarm(app, "the power helper was removed");
+            blocking(tools::helper_uninstall).await??;
+            lid_log(&st, "power helper removed");
+            *lock(&st.nosleep) = None;
             to_json(lid_view(&st))
         }
         // Trial run from the settings: the real script, no power action, BARWATCH_LID_TEST=1.
@@ -1656,6 +1760,8 @@ pub fn run() {
                 // Trim start-up garbage back to the OS after the first few ticks.
                 trim_in: AtomicU32::new(3),
                 pop_pid: Mutex::new(None),
+                pop_hidden: AtomicBool::new(false),
+                ui_req: Mutex::new(None),
                 set_pid: Mutex::new(None),
                 sampler: OnceLock::new(),
                 procs: Mutex::new(None),
@@ -1684,6 +1790,7 @@ pub fn run() {
             handle.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
             rpc::serve(handle.clone());
             spawn_sampler(handle.clone());
+            spawn_update_check(&handle);
             #[cfg(target_os = "macos")]
             if cfg.dock_icon {
                 let _ = handle.set_dock_visibility(true);
@@ -1691,10 +1798,11 @@ pub fn run() {
 
             if hide::supported() {
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-                let (toggle, all, dash) = (
+                let (toggle, all, dash, search) = (
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Comma),
                     Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER), Code::Comma),
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::Period),
+                    Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyK),
                 );
                 handle.plugin(
                     tauri_plugin_global_shortcut::Builder::new()
@@ -1708,12 +1816,14 @@ pub fn run() {
                                 hide_toggle(app);
                             } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::Period) {
                                 ui::open(app, "popover", None);
+                            } else if sc.matches(Modifiers::ALT | Modifiers::SUPER, Code::KeyK) {
+                                ui::open_section_popover(app, "search");
                             }
                         })
                         .build(),
                 )?;
                 // A taken shortcut is not an error worth failing start-up for.
-                for sc in [toggle, all, dash] {
+                for sc in [toggle, all, dash, search] {
                     let _ = handle.global_shortcut().register(sc);
                 }
                 if cfg.hide.enabled {
@@ -1726,7 +1836,7 @@ pub fn run() {
                 let _ = cfg.save(&st.cfg_path);
                 ui::welcome(&handle);
             }
-            if cfg.lid.arm_at_launch {
+            if cfg.lid.armed || cfg.lid.arm_at_launch {
                 if let Err(e) = lid_arm(&handle, None) {
                     eprintln!("barwatch: lid action: {e}");
                 }

@@ -477,6 +477,21 @@ pub struct TopProcs {
     pub disk: Vec<Proc>,
 }
 
+/// A process's physical footprint: the "Memory" column of Activity Monitor. Resident size
+/// counts shared framework pages and reads several times too high for most apps. `None` for
+/// processes of other users, which only root may inspect.
+#[cfg(target_os = "macos")]
+fn footprint(pid: u32) -> Option<u64> {
+    // SAFETY: zeroed POD out-struct of the size the V4 flavour writes.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+    (r == 0).then_some(info.ri_phys_footprint)
+}
+#[cfg(not(target_os = "macos"))]
+fn footprint(_: u32) -> Option<u64> {
+    None
+}
+
 /// Process table. Created on demand and dropped when the Processes tab closes: it is
 /// the only part of the app whose memory grows with the machine's workload.
 pub struct Procs {
@@ -507,7 +522,7 @@ impl Procs {
                     pid: pid.as_u32(),
                     name: p.name().to_string_lossy().into_owned(),
                     cpu: p.cpu_usage(),
-                    mem: p.memory(),
+                    mem: footprint(pid.as_u32()).unwrap_or_else(|| p.memory()),
                     io: (io.read_bytes + io.written_bytes) as f64 / dt,
                 }
             })
@@ -551,6 +566,13 @@ mod tests {
         assert_eq!(cpu, Some(55.0));
         assert_eq!(gpu, Some(40.0));
         assert_eq!(summarize_temps(&[]), (None, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn own_footprint_is_read() {
+        let fp = footprint(std::process::id()).expect("own footprint");
+        assert!(fp > 1 << 20, "footprint {fp}");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 pub const MODULES: [&str; 11] = ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer"];
 /// Widget styles a module can be drawn with. `auto` picks the module's default.
 pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
-pub const CHEVRON_STYLES: [&str; 4] = ["chevron", "arrow", "dots", "eye"];
+pub const CHEVRON_STYLES: [&str; 6] = ["chevron", "arrow", "dots", "eye", "line", "circle"];
 /// Dashboard backdrop: opaque (small), classic blur or real Liquid Glass (macOS 26+); the two translucent ones need a transparent page, which costs GPU memory.
 pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
 /// What closing the lid does while the lid action is armed (Lidkill's modes, minus the
@@ -112,8 +112,11 @@ pub struct LidSettings {
     pub notify: bool,
     /// Log what would happen instead of doing it.
     pub dry_run: bool,
-    /// Arm when Barwatch starts (asks for the administrator password then).
+    /// Arm when Barwatch starts.
     pub arm_at_launch: bool,
+    /// Armed (until stopped) when Barwatch last ran: it arms again at launch, without a password
+    /// once the power helper is installed. Kept by Barwatch, not edited by the settings page.
+    pub armed: bool,
     /// Run `hook` right before the action. Off by default; the path alone does nothing.
     pub hook_enabled: bool,
     /// Absolute path of a script of yours, run as you (never as root).
@@ -132,6 +135,7 @@ impl Default for LidSettings {
             notify: false,
             dry_run: false,
             arm_at_launch: false,
+            armed: false,
             hook_enabled: false,
             hook: String::new(),
             hook_timeout_s: 5,
@@ -172,6 +176,10 @@ pub struct HideSettings {
     pub hover_delay_ms: u32,
     /// Hide again as soon as you click somewhere else.
     pub click_away: bool,
+    /// Middle click anywhere in the menu bar reveals or hides.
+    pub middle_click: bool,
+    /// A click on empty menu bar space reveals or hides.
+    pub empty_click: bool,
     /// Show a chevron status item that reveals and hides.
     pub chevron: bool,
     pub chevron_style: String,
@@ -188,6 +196,8 @@ impl Default for HideSettings {
             hover: false,
             hover_delay_ms: 300,
             click_away: true,
+            middle_click: true,
+            empty_click: false,
             chevron: true,
             chevron_style: "chevron".into(),
         }
@@ -266,6 +276,11 @@ pub struct Settings {
     pub dock_icon: bool,
     /// One of `MATERIALS`; read when the dashboard opens.
     pub material: String,
+    /// Seconds a closed dashboard stays ready (hidden) so opening it again is instant; then its
+    /// process and memory are freed. 0 = free at once (lightest).
+    pub ui_keep_s: u32,
+    /// Look for a new release once a day and notify when there is one.
+    pub update_check: bool,
     pub awake: AwakeSettings,
     pub lid: LidSettings,
     /// Extra IANA time zones shown in the dashboard, e.g. `Europe/Berlin`.
@@ -298,6 +313,8 @@ impl Default for Settings {
             paused: false,
             dock_icon: false,
             material: "solid".into(),
+            ui_keep_s: 15,
+            update_check: true,
             awake: AwakeSettings::default(),
             lid: LidSettings::default(),
             clocks: vec![],
@@ -329,9 +346,30 @@ pub fn normalize_host(raw: &str) -> Option<String> {
     plain_host(raw)
 }
 
-/// A ping target: a bare host (ICMP) or `tcp:host:port` (time to open a TCP connection, for
-/// hosts that drop ICMP).
+/// `http(s)://host[:port]/path` with a lowercased scheme and host and a path free of anything a
+/// URL may not hold. `None` for anything else.
+fn normalize_url(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let scheme = ["https://", "http://"].into_iter().find(|s| lower.starts_with(s))?;
+    let rest = raw[scheme.len()..].split('#').next().unwrap_or("");
+    let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p.parse::<u16>().ok().filter(|p| *p > 0)?)),
+        _ => (hostport, None),
+    };
+    let host = plain_host(host).filter(|h| !h.contains(':'))?;
+    let ok_path = path.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '<' | '>' | '`' | '{' | '}' | '|' | '^'));
+    let url = format!("{scheme}{host}{}/{path}", port.map(|p| format!(":{p}")).unwrap_or_default());
+    (ok_path && url.len() <= 300).then_some(url)
+}
+
+/// A ping target: a bare host (ICMP), `tcp:host:port` (time to open a TCP connection, for hosts
+/// that drop ICMP) or an `http(s)://` URL (time to the first byte of a HEAD reply).
 pub fn normalize_target(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return normalize_url(raw.trim());
+    }
     let t = raw.trim().to_ascii_lowercase();
     let Some(rest) = t.strip_prefix("tcp:") else { return plain_host(&t) };
     let rest = rest.trim_start_matches('/');
@@ -364,6 +402,7 @@ impl Settings {
         }
         self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
         self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
+        self.ui_keep_s = self.ui_keep_s.min(120);
         self.battery_interval_s = self.battery_interval_s.min(120);
         self.ping_interval_s = self.ping_interval_s.clamp(1, 60);
         self.ping_warn_ms = self.ping_warn_ms.clamp(10, 5000);
@@ -480,6 +519,11 @@ mod tests {
         assert_eq!(normalize_target("tcp:example.com:0"), None);
         assert_eq!(normalize_target("tcp:bad host:80"), None);
         assert_eq!(normalize_target("8.8.8.8").as_deref(), Some("8.8.8.8"));
+        assert_eq!(normalize_target("HTTPS://Example.COM/Status?x=1#top").as_deref(), Some("https://example.com/Status?x=1"));
+        assert_eq!(normalize_target("http://example.com:8080").as_deref(), Some("http://example.com:8080/"));
+        assert_eq!(normalize_target("https://example.com/a b"), None);
+        assert_eq!(normalize_target("https://example.com:0/"), None);
+        assert_eq!(normalize_target("https://bad host/"), None);
     }
 
     #[test]

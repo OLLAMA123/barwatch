@@ -6,7 +6,7 @@ use crate::{app::AppState, bar, ping::lock, rpc};
 use serde_json::Value;
 use std::{
     process::{Command, Stdio},
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
     thread,
 };
 use tauri::{AppHandle, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -28,6 +28,11 @@ pub fn open(app: &AppHandle, kind: &'static str, anchor: Option<Rect>) {
     open_with(app, kind, anchor, false, None);
 }
 
+/// Opens the dashboard on one card or panel (`search`, `cpu`, ...).
+pub fn open_section_popover(app: &AppHandle, focus: &str) {
+    open_with(app, "popover", None, false, Some(focus));
+}
+
 /// Opens the settings window on one section (`lid`, `awake`, ...).
 pub fn open_section(app: &AppHandle, section: &str) {
     open_with(app, "settings", None, false, Some(section));
@@ -43,8 +48,31 @@ pub fn open_at(app: &AppHandle, anchor: Rect, module: &str) {
     open_with(app, "popover", Some(anchor), false, Some(module));
 }
 
+/// What a kept dashboard shows when it comes back: (anchor, module to focus).
+pub type Reopen = (Option<[f64; 4]>, Option<String>);
+
+fn anchor_arr(r: Rect) -> [f64; 4] {
+    let (p, s): (PhysicalPosition<f64>, tauri::PhysicalSize<f64>) = (r.position.to_physical(1.0), r.size.to_physical(1.0));
+    [p.x, p.y, s.width, s.height]
+}
+
 fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome: bool, focus: Option<&str>) {
     let st = app.state::<AppState>();
+    // A dashboard kept ready after closing: wake it instead of starting WebKit again.
+    if kind == "popover" && st.pop_hidden.load(Relaxed) {
+        if st.now_ms().saturating_sub(st.closed_at.load(Relaxed)) < 250 {
+            return;
+        }
+        if let Some(pid) = *lock(&st.pop_pid) {
+            let a = anchor.or_else(|| bar::anchor(&lock(&st.bar))).map(anchor_arr);
+            *lock(&st.ui_req) = Some((a, focus.map(str::to_owned)));
+            // SAFETY: a plain signal to our own child process.
+            if unsafe { libc::kill(pid as i32, libc::SIGUSR1) } == 0 {
+                return;
+            }
+            *lock(&st.ui_req) = None;
+        }
+    }
     let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
     if let Some(pid) = lock(slot).take() {
         terminate(pid);
@@ -66,11 +94,12 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
         cmd.arg("--focus").arg(f);
     }
     if kind == "popover" {
-        cmd.arg("--material").arg(lock(&st.cfg).material.clone());
+        let cfg = lock(&st.cfg);
+        cmd.arg("--material").arg(&cfg.material).arg("--keep").arg(cfg.ui_keep_s.to_string());
     }
     if let Some(r) = anchor.or_else(|| bar::anchor(&lock(&st.bar))) {
-        let (p, s): (PhysicalPosition<f64>, tauri::PhysicalSize<f64>) = (r.position.to_physical(1.0), r.size.to_physical(1.0));
-        cmd.arg("--anchor").arg(format!("{},{},{},{}", p.x, p.y, s.width, s.height));
+        let [x, y, w, h] = anchor_arr(r);
+        cmd.arg("--anchor").arg(format!("{x},{y},{w},{h}"));
     }
     let Ok(mut child) = cmd.spawn() else { return };
     let pid = child.id();
@@ -81,7 +110,10 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
     let _ = thread::Builder::new().name("bw-ui-wait".into()).stack_size(128 * 1024).spawn(move || {
         let _ = child.wait();
         let st = app.state::<AppState>();
-        st.ui_open.fetch_sub(1, Relaxed);
+        // A hidden (kept ready) dashboard was already taken off the count.
+        if !(kind == "popover" && st.pop_hidden.swap(false, Relaxed)) {
+            st.ui_open.fetch_sub(1, Relaxed);
+        }
         let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
         let mut g = lock(slot);
         if *g == Some(pid) {
@@ -123,14 +155,111 @@ async fn rpc(cmd: String, args: Option<Value>) -> Result<Value, String> {
 
 #[tauri::command]
 fn close_window(w: tauri::WebviewWindow) {
-    let _ = w.close();
+    dismiss(&w);
+}
+
+/// Seconds a closed dashboard stays ready (`--keep`); 0 closes it for real.
+static KEEP_S: AtomicU64 = AtomicU64::new(0);
+/// Bumped on every show, so an older "free it now" timer can tell it was overtaken.
+static SHOWN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Dismissed and kept ready: late "show now" fallbacks must not bring it back.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Write end of the pipe the SIGUSR1 handler pokes.
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_usr1(_: libc::c_int) {
+    let fd = WAKE_FD.load(Relaxed);
+    if fd >= 0 {
+        // SAFETY: write(2) is async-signal-safe; one byte into our own pipe.
+        unsafe {
+            libc::write(fd, [1u8].as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Closes the dashboard, or hides it and keeps it ready for `KEEP_S` seconds.
+fn dismiss(w: &tauri::WebviewWindow) {
+    let keep = KEEP_S.load(Relaxed);
+    if keep == 0 || w.label() != "popover" {
+        let _ = w.close();
+        return;
+    }
+    if !w.is_visible().unwrap_or(false) {
+        return;
+    }
+    HIDDEN.store(true, Relaxed);
+    let _ = w.hide();
+    let _ = w.eval("window.__hidden=true");
+    tauri::async_runtime::spawn(async { rpc::call("ui_state", serde_json::json!({ "shown": false })).await });
+    let gen = SHOWN_GEN.load(Relaxed);
+    let w2 = w.clone();
+    let _ = thread::Builder::new().name("bw-keep".into()).stack_size(64 * 1024).spawn(move || {
+        thread::sleep(std::time::Duration::from_secs(keep));
+        if SHOWN_GEN.load(Relaxed) == gen {
+            let w3 = w2.clone();
+            let _ = w2.run_on_main_thread(move || {
+                if SHOWN_GEN.load(Relaxed) == gen {
+                    let _ = w3.close();
+                }
+            });
+        }
+    });
+}
+
+/// Puts the dashboard under its status item, kept on the monitor.
+fn place(w: &tauri::WebviewWindow, a: [f64; 4]) {
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (mx, mw) = w.current_monitor().ok().flatten().map_or((0.0, f64::MAX / 4.0), |m| (m.position().x as f64, m.size().width as f64));
+    let x = popover_x(a[0], a[2], POP_W * scale, mx, mw, 8.0 * scale);
+    let _ = w.set_position(PhysicalPosition::new(x, a[1] + a[3] + 4.0 * scale));
+}
+
+/// SIGUSR1 from the tray process: show the kept dashboard again, where and how it asks.
+fn listen_for_reopen(app: tauri::AppHandle) {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: plain pipe(2) and signal(2); the handler only writes one byte.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        WAKE_FD.store(fds[1], Relaxed);
+        libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t);
+    }
+    let _ = thread::Builder::new().name("bw-reopen".into()).stack_size(128 * 1024).spawn(move || loop {
+        let mut b = [0u8; 1];
+        // SAFETY: reading into a one-byte buffer from our own pipe.
+        if unsafe { libc::read(fds[0], b.as_mut_ptr().cast(), 1) } != 1 {
+            return;
+        }
+        let req = tauri::async_runtime::block_on(rpc::call("ui_take", Value::Null)).ok();
+        let (anchor, focus) = req.and_then(|v| serde_json::from_value::<Option<Reopen>>(v).ok().flatten()).unwrap_or((None, None));
+        let focus = focus.filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())).unwrap_or_default();
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(w) = a.get_webview_window("popover") else { return };
+            SHOWN_GEN.fetch_add(1, Relaxed);
+            HIDDEN.store(false, Relaxed);
+            if let Some(r) = anchor {
+                place(&w, r);
+            }
+            tauri::async_runtime::spawn(async { rpc::call("ui_state", serde_json::json!({ "shown": true })).await });
+            // The page refreshes, then shows the window (popover_ready); the timer is a fallback.
+            let _ = w.eval(format!("window.__reopen && window.__reopen('{focus}')"));
+            let w2 = w.clone();
+            let _ = thread::Builder::new().name("bw-show".into()).stack_size(64 * 1024).spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(400));
+                let w3 = w2.clone();
+                let _ = w2.run_on_main_thread(move || popover_ready(w3));
+            });
+        });
+    });
 }
 
 /// The dashboard stays hidden until its first frame exists (no white flash); the page calls this
 /// once it has rendered. Idempotent, so the start-up fallback below can call it too.
 #[tauri::command]
 fn popover_ready(w: tauri::WebviewWindow) {
-    if w.is_visible().unwrap_or(true) {
+    if HIDDEN.load(Relaxed) || w.is_visible().unwrap_or(true) {
         return;
     }
     let _ = w.show();
@@ -273,7 +402,8 @@ pub fn popover_x(anchor_x: f64, anchor_w: f64, win_w: f64, mon_x: f64, mon_w: f6
     (anchor_x + anchor_w / 2.0 - win_w / 2.0).clamp(mon_x + margin, (mon_x + mon_w - win_w - margin).max(mon_x + margin))
 }
 
-pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Option<&str>, material: &str) {
+pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Option<&str>, material: &str, keep_s: u64) {
+    KEEP_S.store(keep_s.min(120), Relaxed);
     let material = effective_material(material);
     // Module ids are short lowercase words; anything else never reaches the page script.
     let focus = focus.filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())).map(str::to_owned);
@@ -313,29 +443,30 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                     .visible(false)
                     .build()?
             } else {
-                builder.title("Barwatch").inner_size(800.0, 600.0).min_inner_size(660.0, 460.0).center().build()?
+                // The native file-drop handler would swallow the layout editor's in-page drag and drop.
+                builder
+                    .title("Barwatch")
+                    .inner_size(800.0, 600.0)
+                    .min_inner_size(660.0, 460.0)
+                    .center()
+                    .disable_drag_drop_handler()
+                    .build()?
             };
             if popover {
+                listen_for_reopen(app.handle().clone());
                 let applied = apply_material(&w, material, POP_RADIUS);
                 if applied != material {
                     // The native material could not be set up: let the page paint its own panel.
                     let _ = w.eval(format!("window.__MATERIAL='{applied}';document.documentElement.dataset.m='{applied}'"));
                 }
                 if let Some(a) = anchor {
-                    let scale = w.scale_factor().unwrap_or(1.0);
-                    let (mx, mw) = w
-                        .current_monitor()
-                        .ok()
-                        .flatten()
-                        .map_or((0.0, f64::MAX / 4.0), |m| (m.position().x as f64, m.size().width as f64));
-                    let x = popover_x(a[0], a[2], POP_W * scale, mx, mw, 8.0 * scale);
-                    let _ = w.set_position(PhysicalPosition::new(x, a[1] + a[3] + 4.0 * scale));
+                    place(&w, a);
                 }
                 let w2 = w.clone();
                 w.on_window_event(move |e| {
                     // BARWATCH_KEEP_OPEN=1 keeps it open (memory measurements, screenshots).
                     if let (WindowEvent::Focused(false), None) = (e, std::env::var_os("BARWATCH_KEEP_OPEN")) {
-                        let _ = w2.close();
+                        dismiss(&w2);
                     }
                 });
                 // The page shows the window once it has drawn; if it never does (script error), show it anyway.
