@@ -291,3 +291,25 @@ body.settings-body { background: var(--bg); }
 .app > .toast.on { opacity: 1; transform: translate(-50%, 0); }
 
 [hidden] { display: none !important; }
+
+/* menu bar apps: layout editor lanes, chips, icons, finder */
+.appico { width: 18px; height: 18px; flex: none; border-radius: 4px; }
+.appico.none { background: var(--fill, rgba(127,127,127,.18)); }
+.lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 6px; }
+.lane { min-height: 120px; max-height: 300px; overflow-y: auto; border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 5px; background: rgba(127,127,127,.08); outline: 2px dashed transparent; transition: outline-color .15s, background .15s; }
+.lane.over { outline-color: var(--accent, #0a84ff); background: rgba(10,132,255,.10); }
+.lane-h { font-weight: 600; font-size: 12.5px; }
+.lane > small { color: var(--fg2); font-size: 11px; margin-bottom: 2px; }
+.chip { display: flex; align-items: center; gap: 7px; padding: 4px 4px 4px 6px; border-radius: 8px; background: var(--card, rgba(255,255,255,.7)); font-size: 12.5px; cursor: grab; user-select: none; }
+.chip:focus-visible { outline: 2px solid var(--accent, #0a84ff); }
+.chip.drag { opacity: .45; }
+.chip .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .btn.mini { padding: 0 7px; min-height: 20px; }
+input.find { width: 100%; margin-top: 10px; }
+.list.applist button.app { display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 2px; border-radius: 7px; color: inherit; font: inherit; cursor: pointer; }
+.applist .app:hover, .applist .app:focus-visible { background: rgba(127,127,127,.12); }
+.applist .app .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: rgba(127,127,127,.16); color: var(--fg2); flex: none; }
+.tag.visible { background: rgba(52,199,89,.16); }
+.tag.always { background: rgba(255,69,58,.14); }
+@media (max-width: 700px) { .lanes { grid-template-columns: 1fr; } }

@@ -171,6 +171,7 @@
 
   function selectTab(t, instant) {
     tab = t;
+    if (t === "tools" && tools.loadApps) tools.loadApps();
     const i = TABS.indexOf(t);
     $$("#tabs button").forEach((b) => { const on = b.dataset.t === t; b.classList.toggle("on", on); b.setAttribute("aria-selected", on); });
     const thumb = $("#tabs .thumb");
@@ -225,6 +226,11 @@
   /** Opened from a menu bar item: show that module's tab and card, with a short highlight. */
   function focusModule(m) {
     if (!/^[a-z]+$/.test(m)) return;
+    if (m === "search") {
+      selectTab("tools", true);
+      setTimeout(() => { if (tools.hideFind) { tools.hideFind.scrollIntoView({ block: "center" }); tools.hideFind.focus(); tools.hideFind.select(); } }, 60);
+      return;
+    }
     const tab = { ping: "net", timer: "tools" }[m];
     if (tab) { selectTab(tab, true); return; }
     const c = $(`#p-ov [data-m=${m}]`);
@@ -511,7 +517,32 @@
     tools.hide = card("Menu bar icons", "eyeoff", "--gpu-a", "--gpu-b"); tools.hideInfo = el("div", "sub");
     const hRow = el("div", "pill");
     hRow.append(btn("Hide", () => call("hide_mode", { mode: "hidden" })), btn("Reveal", () => call("hide_mode", { mode: "revealed" })), btn("Reveal all", () => call("hide_mode", { mode: "all" })));
-    tools.hide.append(tools.hideInfo, hRow);
+    // Find a menu bar app (⌥⌘K): type, then Return or a click reveals its icon and closes the dashboard.
+    const hFind = el("input"), hList = el("div", "list applist");
+    hFind.type = "search"; hFind.placeholder = "Find a menu bar app  ⌥⌘K"; hFind.className = "find";
+    let appsCache = null, hideCfg = null;
+    const drawApps = () => {
+      if (!appsCache) return;
+      const q = hFind.value.trim().toLowerCase();
+      const rows = appsCache.filter((a) => !q || a.name.toLowerCase().includes(q)).slice(0, q ? 40 : 8);
+      hList.replaceChildren(...rows.map((a) => {
+        const sec = hideCfg ? SECTION_OF(hideCfg, a.id) : "hidden", r = el("button", "li app");
+        r.append(appIcon(a), el("span", "grow", a.name), el("span", "tag " + sec, SECTION_NAME[sec]));
+        r.addEventListener("click", async () => { await call("hide_mode", { mode: sec === "always" ? "all" : "revealed" }); closeWindow(); });
+        return r;
+      }), ...(rows.length ? [] : [el("div", "sub", "No running app matches.")]));
+    };
+    hFind.addEventListener("input", drawApps);
+    hFind.addEventListener("keydown", (e) => { if (e.key === "Enter") { const first = $(".app", hList); if (first) first.click(); } });
+    tools.hideFind = hFind;
+    tools.loadApps = async () => {
+      if (appsCache) return;
+      const [a, s] = await Promise.all([call("running_apps"), call("settings_get")]);
+      if (ok(a)) appsCache = a.filter((x) => x.id !== "com.apple.systemuiserver");
+      if (ok(s)) hideCfg = s.hide;
+      drawApps();
+    };
+    tools.hide.append(tools.hideInfo, hRow, hFind, hList);
 
     const more = card("Barwatch", "info", "--misc-a", "--misc-b"), mMsg = el("div", "msg"), mRow = el("div", "pill");
     mRow.append(
@@ -524,6 +555,15 @@
     more.append(mRow, mMsg);
     p.append(speed, tr, net, awake, lidC, power, timer, tools.hide, more);
   }
+
+  // ------------------------------------------------------------ menu bar apps (shared by the dashboard and settings)
+  const SECTION_OF = (H, id) => (H.visible.includes(id) ? "visible" : H.always_hidden.includes(id) ? "always" : "hidden");
+  const SECTION_NAME = { visible: "Visible", hidden: "Hidden", always: "Always hidden" };
+  function moveApp(H, id, to) {
+    H.visible = H.visible.filter((x) => x !== id); H.always_hidden = H.always_hidden.filter((x) => x !== id);
+    if (to === "visible") H.visible.push(id); else if (to === "always") H.always_hidden.push(id);
+  }
+  const appIcon = (a) => { const i = el("img", "appico"); i.alt = ""; if (a.icon) i.src = a.icon; else i.classList.add("none"); return i; };
 
   // ------------------------------------------------------------ lid action (shared by the dashboard and settings)
   function lidText(v) {
@@ -667,7 +707,7 @@
   function pingGroups() {
     return [
       group("Probing",
-        row("Hosts", "Up to four, comma separated. Use tcp:host:443 for hosts that drop ping.", text(() => S.ping_hosts.join(", "), (v) => (S.ping_hosts = v.split(",")), "1.1.1.1, 8.8.8.8")),
+        row("Hosts", "Up to four, comma separated: a host (ping), tcp:host:443 for hosts that drop ping, or an https:// address (HTTP HEAD, time to first byte, every 5 s at most).", text(() => S.ping_hosts.join(", "), (v) => (S.ping_hosts = v.split(",")), "1.1.1.1, 8.8.8.8")),
         row("Ping every", null, select(SPEEDS, () => S.ping_interval_s, (v) => (S.ping_interval_s = v))),
         row("Warn above", "Marks the menu bar item as slow", number(() => S.ping_warn_ms, (v) => (S.ping_warn_ms = v), 10, 5000, "ms")),
         row("Loss window", "Probes used for loss, average and jitter", number(() => S.loss_window, (v) => (S.loss_window = v), 10, 500))),
@@ -695,20 +735,34 @@
     out.push(group("Reveal",
       row("Reveal on hover", "Rest the pointer in the right part of the menu bar", toggle(() => H.hover, (v) => (H.hover = v))),
       row("Hover delay", null, number(() => H.hover_delay_ms, (v) => (H.hover_delay_ms = v), 100, 2000, "ms")),
+      row("Middle click in the menu bar", "Reveals or hides, wherever you click in the bar", toggle(() => H.middle_click, (v) => (H.middle_click = v))),
+      row("Click empty menu bar space", "Reveals or hides. Clicks that open a menu or hit an icon are ignored", toggle(() => H.empty_click, (v) => (H.empty_click = v))),
       row("Chevron in the menu bar", "Click reveals or hides, double-click reveals everything", toggle(() => H.chevron, (v) => (H.chevron = v))),
-      row("Chevron style", null, select([["chevron", "Chevrons"], ["arrow", "Arrow"], ["dots", "Dots"], ["eye", "Eye"]], () => H.chevron_style, (v) => (H.chevron_style = v))),
-      note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘. open the dashboard")));
+      row("Chevron style", null, select([["chevron", "Chevrons"], ["arrow", "Arrow"], ["dots", "Dots"], ["eye", "Eye"], ["line", "Line"], ["circle", "Circle"]], () => H.chevron_style, (v) => (H.chevron_style = v))),
+      note("Shortcuts: ⌥⌘, reveal or hide · ⌃⌥⌘, reveal everything · ⌥⌘K find a menu bar app · ⌥⌘. open the dashboard")));
     if (apps) {
-      const sect = (id) => (H.visible.includes(id) ? "visible" : H.always_hidden.includes(id) ? "always" : "hidden");
-      const box = el("div", "apps");
-      apps.forEach((a) => {
-        const r = el("div", "approw"); r.append(el("span", "grow", a.name));
-        r.append(select([["visible", "Visible"], ["hidden", "Hidden"], ["always", "Always hidden"]], () => sect(a.id), (v) => {
-          H.visible = H.visible.filter((x) => x !== a.id); H.always_hidden = H.always_hidden.filter((x) => x !== a.id);
-          if (v === "visible") H.visible.push(a.id); else if (v === "always") H.always_hidden.push(a.id);
-        })); box.append(r);
-      });
-      const r1 = el("div", "set col"); r1.append(el("div", "t", "Which section is each app in?"), box);
+      // Layout editor: drag app chips between the three sections (or use the arrow on a chip, or ← → on a focused chip).
+      const LANES = [["visible", "Visible", "Always shown"], ["hidden", "Hidden", "Back on reveal"], ["always", "Always hidden", "Only on reveal all"]];
+      const lanes = el("div", "lanes");
+      const draw = () => lanes.replaceChildren(...LANES.map(([id, title, sub], li) => {
+        const lane = el("div", "lane"); lane.append(el("div", "lane-h", title), el("small", "", sub));
+        const move = (app, to) => { moveApp(H, app, to); save(); draw(); };
+        apps.filter((a) => SECTION_OF(H, a.id) === id).forEach((a) => {
+          const chip = el("div", "chip"); chip.draggable = true; chip.tabIndex = 0; chip.title = a.name;
+          const next = btn("›", () => move(a.id, LANES[(li + 1) % 3][0]), "mini"); next.title = "Move to " + LANES[(li + 1) % 3][1];
+          chip.append(appIcon(a), el("span", "grow", a.name), next);
+          chip.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", a.id); e.dataTransfer.effectAllowed = "move"; chip.classList.add("drag"); });
+          chip.addEventListener("dragend", () => chip.classList.remove("drag"));
+          chip.addEventListener("keydown", (e) => { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); move(a.id, LANES[(li + (e.key === "ArrowRight" ? 1 : 2)) % 3][0]); } });
+          lane.append(chip);
+        });
+        lane.addEventListener("dragover", (e) => { e.preventDefault(); lane.classList.add("over"); });
+        lane.addEventListener("dragleave", (e) => { if (!lane.contains(e.relatedTarget)) lane.classList.remove("over"); });
+        lane.addEventListener("drop", (e) => { e.preventDefault(); lane.classList.remove("over"); const app = e.dataTransfer.getData("text/plain"); if (app && SECTION_OF(H, app) !== id) move(app, id); });
+        return lane;
+      }));
+      draw();
+      const r1 = el("div", "set col"); r1.append(el("div", "t", "Drag apps between the sections"), lanes);
       const sys = el("div", "mods");
       SYS.forEach(([id, label]) => {
         const l = el("label"), i = el("input"); i.type = "checkbox"; i.checked = H.system_items.includes(id);
@@ -723,7 +777,8 @@
     const spacing = el("input"); spacing.type = "range"; spacing.min = 1; spacing.max = 16; spacing.value = 6;
     const sp = el("div", "pill");
     sp.append(spacing, btn("Apply", async () => { const r = await call("icon_spacing_set", { px: Number(spacing.value) }); flash(ok(r) ? "Saved" : errText(r)); }), btn("Reset", async () => { const r = await call("icon_spacing_set", { px: null }); flash(ok(r) ? "Reset" : errText(r)); }));
-    out.push(group("Now", row("Right now", null, now), row("Tighter menu bar icons (experimental)", "Gap between all menu bar icons. Takes effect after you log out and in.", sp)));
+    sp.append(btn("Restart menu bar", async () => { const r = await call("menubar_restart"); flash(ok(r) ? "Restarted" : errText(r)); }));
+    out.push(group("Now", row("Right now", null, now), row("Tighter menu bar icons (experimental)", "Gap between all menu bar icons. Apply, then Restart menu bar for the system's icons; other apps pick it up when they restart.", sp)));
     return out;
   }
 
@@ -761,11 +816,16 @@
     ["Battery", "Power off after 3 s, only on battery", { action: "poweroff", delay_s: 3, when: "battery", ignore_external: false }],
   ];
   function lidGroups() {
-    const L = S.lid, info = el("div", "msg"), ctl = el("div", "pill"), log = el("div", "list"), box = el("div");
-    let key = "";
+    const L = S.lid, info = el("div", "msg"), ctl = el("div", "pill"), log = el("div", "list"), box = el("div"), helper = el("div", "pill"), hMsg = el("div", "sub");
+    let key = "", hKey = null;
     const draw = (v) => {
       if (!ok(v)) { info.className = "msg err"; info.textContent = errText(v); return; }
       info.className = "msg"; info.textContent = lidText(v);
+      if (hKey !== v.helper) {
+        hKey = v.helper;
+        hMsg.textContent = v.helper ? "Power helper installed: arming never asks for a password, and an armed Mac stays armed after a restart." : "Power helper not installed: the first time you arm, macOS asks for your password once. Never again after that.";
+        helper.replaceChildren(v.helper ? btn("Remove helper", () => act("lid_helper_remove"), "danger") : btn("Install helper now", () => act("lid_helper_install")));
+      }
       if (key !== lidKey(v)) { key = lidKey(v); ctl.replaceChildren(...lidButtons(v, act)); }
       log.replaceChildren(...v.log.map((l) => { const i = l.indexOf("  "); return liRow(l.slice(i + 2), l.slice(0, i)); }));
     };
@@ -781,7 +841,7 @@
       group("Only when",
         row("Power source", null, select([["any", "Always"], ["battery", "On battery only"], ["ac", "On the power adapter only"]], () => L.when, (v) => (L.when = v))),
         row("Ignore with an external display", "Closing the lid at a desk then keeps the Mac running", toggle(() => L.ignore_external, (v) => (L.ignore_external = v))),
-        row("Arm when Barwatch starts", "Asks for your password at launch", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
+        row("Arm when Barwatch starts", "Even if you disarmed it last time", toggle(() => L.arm_at_launch, (v) => (L.arm_at_launch = v)))),
       group("Hook script (advanced)",
         note("Runs a script of yours right before the action, for example to save work or send a message. It runs as you, never as administrator, with no arguments; it gets BARWATCH_LID_ACTION (and LIDKILL_MODE) and is stopped at the time limit. The action follows either way. It must belong to you and other users must not be able to change it. Not run in a dry run. Off unless you switch it on."),
         row("Run a script before the action", null, toggle(() => L.hook_enabled, (v) => (L.hook_enabled = v))),
@@ -799,7 +859,7 @@
     ];
     box.append(...controls());
     return [
-      group("Status", info, ctl, note("Arming asks for your administrator password once per Barwatch run and switches sleep off, so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Barwatch.")),
+      group("Status", info, ctl, hMsg, helper, note("While armed, sleep is off so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Barwatch. Armed until you stop it stays armed across restarts; timed arms do not.")),
       box,
       group("Activity", log, note("Shortcuts: menu bar › Lid Action · Terminal: barwatch lid on | lid 60 | lid off | lid skip")),
     ];
@@ -845,11 +905,13 @@
     out.push(
       group("Start-up",
         row("Launch at login", null, login),
-        row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v)))),
+        row("Show in the Dock", "Barwatch is a menu bar app and hides its Dock icon by default", toggle(() => S.dock_icon, (v) => (S.dock_icon = v))),
+        row("Check for updates once a day", "A notification when a new version is out", toggle(() => S.update_check, (v) => (S.update_check = v)))),
       group("Appearance",
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
-        row("Dashboard material", "Liquid Glass (macOS 26 or later) and Frosted make the dashboard see-through, but use about 200 MB more graphics memory while it is open. Solid is lightest. Applies the next time the dashboard opens.", select([["solid", "Solid (lightest)"], ["glass", "Liquid Glass"], ["frosted", "Frosted"]], () => S.material || "solid", (v) => (S.material = v)))),
+        row("Dashboard material", "Liquid Glass (macOS 26 or later) and Frosted make the dashboard see-through, but use about 200 MB more graphics memory while it is open. Solid is lightest. Applies the next time the dashboard opens.", select([["solid", "Solid (lightest)"], ["glass", "Liquid Glass"], ["frosted", "Frosted"]], () => S.material || "solid", (v) => (S.material = v))),
+        row("Keep the dashboard ready after closing", "Opening it again within this time is instant. Then its memory is freed. Off is lightest", select([[0, "Off"], [5, "5 s"], [15, "15 s"], [30, "30 s"], [60, "1 min"]], () => S.ui_keep_s ?? 15, (v) => (S.ui_keep_s = v)))),
       group("Monitoring",
         row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
         row("Clocks", "Extra time zones, e.g. Europe/Berlin, Asia/Tokyo. The first one feeds the Clock module.", text(() => S.clocks.join(", "), (v) => (S.clocks = v.split(",")), "America/New_York, Asia/Tokyo"))),
@@ -890,9 +952,10 @@
   // The window stays hidden until the first frame exists (no white flash).
   const shown = () => { if (shown.done) return; shown.done = true; requestAnimationFrame(() => requestAnimationFrame(() => native("popover_ready"))); };
   async function tick() {
+    if (window.__hidden) return; // kept ready after closing: no work until shown again
+    clocksCache ??= call("settings_get"); // in parallel with the first dash
     const d = await call("dash");
     if (!ok(d)) { if (!lastDash) { set($("#sub"), "Can't reach the menu bar app"); shown(); } return; }
-    clocksCache ??= call("settings_get");
     const s = await clocksCache;
     d.clocks = ok(s) ? s.clocks || [] : [];
     if (smart == null) { smart = ""; call("smart").then((r) => { if (ok(r) && r) smart = r; }); }
@@ -900,6 +963,12 @@
     if (window.__FOCUS && !focusModule.done) { focusModule.done = true; focusModule(window.__FOCUS); }
     shown();
   }
+  // A dashboard kept ready after closing comes back: fresh data first, then the window shows.
+  window.__reopen = async (f) => {
+    window.__hidden = false; shown.done = false;
+    if (f) { focusModule.done = true; focusModule(f); }
+    await tick();
+  };
   if (VIEW === "settings") buildSettings();
   else { buildPopover(); tick(); setInterval(tick, 1000); }
 })();

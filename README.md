@@ -44,9 +44,19 @@ Details and the measurement method: [docs/RAM.md](docs/RAM.md), [docs/ARCHITECTU
 
 ## Install
 
-Download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.
+Easiest, on any Mac (also updates an existing install):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/OLLAMA123/barwatch/main/scripts/install.sh | bash
+```
+
+It downloads the latest release, checks its SHA-256, puts Barwatch in Applications, clears the download quarantine and opens it.
+
+Or download the latest `.dmg` from [Releases](https://github.com/OLLAMA123/barwatch/releases), drag **Barwatch** to Applications and open it. Builds are not notarized yet: on first launch macOS asks you to confirm: open **System Settings › Privacy & Security** and click **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app` once.
 
 macOS 26 and later also ask you to allow every app's menu bar items under **System Settings › Menu Bar**. If nothing appears, that is the reason (Settings › Barwatch has a shortcut button).
+
+**Trouble on another Mac?** "Barwatch is damaged" or "cannot be opened" means the download quarantine: use the install command above, or run `xattr -dr com.apple.quarantine /Applications/Barwatch.app`. No icons: allow Barwatch under System Settings › Menu Bar, and make room (a full menu bar hides the newest icons). Hiding other apps' icons needs macOS 27; everything else runs on macOS 12 or later, Apple silicon or Intel.
 
 Optional, to use the `barwatch` command in a terminal:
 
@@ -139,22 +149,22 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 | --- | --- |
 | Hide and reveal menu bar icons on macOS 27 | ✅ same system mechanism |
 | Visible / Hidden / Always hidden sections | ✅ per app |
-| Layout editor with app icons and drag and drop | 🟡 per-app section picker, no icon previews |
+| Layout editor with app icons and drag and drop | ✅ three sections with app icons; drag, the › button or ← → |
 | Reveal: hotkeys ⌥⌘, and ⌃⌥⌘, | ✅ |
 | Reveal on hover with delay | ✅ |
-| Reveal by clicking empty menu bar space, middle click | ❌ chevron click / double-click instead |
+| Reveal by clicking empty menu bar space, middle click | ✅ both (empty-space click is opt-in; clicks that open a menu or hit an icon are ignored) |
 | Auto-hide after a delay or on click elsewhere | ✅ |
 | Animation styles (instant, smooth, fade) | ❌ macOS' own animation |
-| Panel or row with hidden icons, type to find | ❌ |
-| Search the menu bar (⌥⌘K) | ❌ |
+| Panel or row with hidden icons, type to find | 🟡 type-to-find list of menu bar apps (Tools tab); picking one reveals its icon |
+| Search the menu bar (⌥⌘K) | 🟡 ⌥⌘K opens that finder |
 | Keep Live Activities | ❌ |
-| Shortcuts actions, `dimble://` links | 🟡 CLI and `barwatch://` links, no Shortcuts actions |
+| Shortcuts actions, `dimble://` links | 🟡 CLI and `barwatch://` links (use them from Shortcuts with "Open URLs" or "Run Shell Script") |
 | Per-display behavior | ❌ |
 | Built-in replacements (media, AirDrop, camera pill, focus...) | ❌ keep-awake and timer instead |
 | Separators, app launchers | ❌ |
-| Menu bar icon styles | 🟡 four styles |
-| Tighter icon spacing | 🟡 experimental |
-| Update checks | 🟡 manual, via GitHub releases |
+| Menu bar icon styles | ✅ six chevron styles |
+| Tighter icon spacing | 🟡 experimental, with a "Restart menu bar" button to apply it to the system's icons |
+| Update checks | ✅ daily check with a notification (can be switched off), plus a one-line installer |
 </details>
 
 <details>
@@ -169,7 +179,7 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 | One-click DNS presets incl. dnscrypt-proxy | ✅ plus custom servers and flush |
 | Captive portal detection, DNS auto-revert | ✅ |
 | Preferences (interval, host, thresholds, login item) | ✅ |
-| HTTP HEAD probes of a URL | 🟡 ICMP and TCP instead |
+| HTTP HEAD probes of a URL | ✅ `https://` targets: time to first byte of a HEAD reply, 5xx counts as down |
 </details>
 
 <details>

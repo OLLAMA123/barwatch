@@ -163,10 +163,33 @@ async fn make_pinger(host: &str, ident: u16) -> Option<surge_ping::Pinger> {
 enum Prober {
     Icmp { host: String, ident: u16, pinger: Option<surge_ping::Pinger>, seq: u16, fails: u32 },
     Tcp { host: String, port: u16 },
+    Http { url: String },
+}
+
+/// `curl -w '%{http_code} %{time_starttransfer}'`: milliseconds to the first byte of the reply,
+/// or `None` when nothing answered or the server failed (5xx).
+pub fn parse_http(out: &str) -> Option<f32> {
+    let mut it = out.split_whitespace();
+    let code: u16 = it.next()?.parse().ok()?;
+    let secs: f32 = it.next()?.parse().ok()?;
+    ((100..500).contains(&code) && secs.is_finite()).then_some(secs * 1000.0)
+}
+
+/// HTTP targets are probed at most every 5 s: each probe is a full connection (and TLS) to
+/// somebody else's server.
+fn interval_for(spec: &str, every: Duration) -> Duration {
+    if spec.starts_with("http") {
+        every.max(Duration::from_secs(5))
+    } else {
+        every
+    }
 }
 
 impl Prober {
     fn new(spec: &str, ident: u16) -> Self {
+        if spec.starts_with("http://") || spec.starts_with("https://") {
+            return Prober::Http { url: spec.to_string() };
+        }
         match spec.strip_prefix("tcp:").and_then(|r| r.rsplit_once(':')) {
             Some((h, p)) => Prober::Tcp { host: h.to_string(), port: p.parse().unwrap_or(443) },
             None => Prober::Icmp { host: spec.to_string(), ident, pinger: None, seq: 0, fails: 0 },
@@ -181,6 +204,24 @@ impl Prober {
                 let stream = timeout(Duration::from_millis(1500), TcpStream::connect((host.as_str(), *port))).await.ok()?.ok()?;
                 drop(stream);
                 Some(t0.elapsed().as_secs_f32() * 1000.0)
+            }
+            Prober::Http { url } => {
+                // curl does TLS the way the system does; `-q` ignores any ~/.curlrc, `--proto`
+                // refuses anything but HTTP(S), and no shell is involved.
+                let out = timeout(
+                    Duration::from_secs(7),
+                    tokio::process::Command::new("/usr/bin/curl")
+                        .args(["-q", "-s", "-I", "-o", "/dev/null", "--proto", "=http,https", "--max-time", "6", "-A", "Barwatch"])
+                        .args(["-w", "%{http_code} %{time_starttransfer}", "--", url.as_str()])
+                        .stdin(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                parse_http(&String::from_utf8_lossy(&out.stdout))
             }
             Prober::Icmp { host, ident, pinger, seq, fails } => {
                 if pinger.is_none() {
@@ -210,6 +251,7 @@ fn ident(idx: usize) -> u16 {
 }
 
 async fn ping_loop(shared: Arc<Mutex<Shared>>, idx: usize, spec: String, every: Duration) {
+    let every = interval_for(&spec, every);
     let mut prober = Prober::new(&spec, ident(idx));
     loop {
         let t0 = Instant::now();
@@ -370,7 +412,8 @@ pub fn start(shared: &Arc<Mutex<Shared>>, cfg: &Settings) -> Vec<JoinHandle<()>>
         cfg.ping_hosts.iter().enumerate().map(|(i, h)| spawn(ping_loop(shared.clone(), i, h.clone(), every))).collect();
     if cfg.loss_mode == "active" {
         let every = Duration::from_secs(cfg.active_interval_s as u64);
-        for (i, h) in cfg.ping_hosts.iter().enumerate() {
+        // No bursts at web servers: one HEAD every few seconds is plenty.
+        for (i, h) in cfg.ping_hosts.iter().enumerate().filter(|(_, h)| !h.starts_with("http")) {
             tasks.push(spawn(burst_loop(shared.clone(), i, h.clone(), every, cfg.active_burst)));
         }
     }
@@ -424,6 +467,14 @@ mod tests {
     fn prober_specs() {
         assert!(matches!(Prober::new("tcp:example.com:443", 1), Prober::Tcp { port: 443, .. }));
         assert!(matches!(Prober::new("1.1.1.1", 1), Prober::Icmp { .. }));
+        assert!(matches!(Prober::new("https://example.com/", 1), Prober::Http { .. }));
+        assert_eq!(parse_http("200 0.042"), Some(42.0));
+        assert_eq!(parse_http("405 0.1"), Some(100.0), "a server that refuses HEAD still answered");
+        assert_eq!(parse_http("503 0.1"), None);
+        assert_eq!(parse_http("000 0.000"), None);
+        assert_eq!(parse_http(""), None);
+        assert_eq!(interval_for("https://x/", Duration::from_secs(2)), Duration::from_secs(5));
+        assert_eq!(interval_for("1.1.1.1", Duration::from_secs(2)), Duration::from_secs(2));
     }
 
     #[test]

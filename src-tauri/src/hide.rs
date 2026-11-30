@@ -57,6 +57,22 @@ pub struct Status {
 pub struct AppInfo {
     pub id: String,
     pub name: String,
+    /// 32 px icon as a `data:` URL, for the layout editor (only when asked for).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+}
+
+/// Standard base64 (for `data:` URLs).
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 pub fn parse_major(version: &str) -> u32 {
@@ -86,7 +102,7 @@ pub fn apply(cfg: &HideSettings, mode: Mode) -> Result<(), String> {
         deactivate();
         return Ok(());
     }
-    let running: Vec<String> = if mode == Mode::Revealed { running_apps().into_iter().map(|a| a.id).collect() } else { vec![] };
+    let running: Vec<String> = if mode == Mode::Revealed { running_apps(false).into_iter().map(|a| a.id).collect() } else { vec![] };
     let (items, ids) = allowlist(cfg, OWN_ID, mode, &running);
     activate(&items, &ids)?;
     set_mode(mode);
@@ -227,8 +243,9 @@ mod imp {
         ACTIVE.store(false, Relaxed);
     }
 
-    /// Running apps that can own a menu bar item, for the "keep visible" list.
-    pub fn running_apps() -> Vec<AppInfo> {
+    /// Running apps that can own a menu bar item, for the "keep visible" list. `icons` also
+    /// renders each app's icon (main thread only).
+    pub fn running_apps(icons: bool) -> Vec<AppInfo> {
         let mut out: Vec<AppInfo> = vec![];
         for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
             if app.activationPolicy() == NSApplicationActivationPolicy::Prohibited {
@@ -239,10 +256,19 @@ mod imp {
             if id == OWN_ID || id == SYSTEM_UI_SERVER || out.iter().any(|a| a.id == id) {
                 continue;
             }
-            out.push(AppInfo { id, name: name.to_string() });
+            let icon = icons
+                .then(|| {
+                    // SAFETY: `icon` is a documented NSRunningApplication getter returning an NSImage or nil.
+                    let img: *mut AnyObject = unsafe { msg_send![&*app, icon] };
+                    // SAFETY: non-null NSImage owned by the running application object.
+                    (!img.is_null()).then(|| crate::widget::icon_png(unsafe { &*img }, 32)).flatten()
+                })
+                .flatten()
+                .map(|png| format!("data:image/png;base64,{}", base64(&png)));
+            out.push(AppInfo { id, name: name.to_string(), icon });
         }
         out.sort_by_key(|a| a.name.to_lowercase());
-        out.insert(0, AppInfo { id: SYSTEM_UI_SERVER.into(), name: "System extras (Siri, Time Machine, VPN…)".into() });
+        out.insert(0, AppInfo { id: SYSTEM_UI_SERVER.into(), name: "System extras (Siri, Time Machine, VPN…)".into(), icon: None });
         out
     }
 }
@@ -260,7 +286,7 @@ mod imp {
         Err("hiding menu bar icons is only available on macOS".into())
     }
     pub fn deactivate() {}
-    pub fn running_apps() -> Vec<AppInfo> {
+    pub fn running_apps(_: bool) -> Vec<AppInfo> {
         vec![]
     }
 }
@@ -268,6 +294,15 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
 
     #[test]
     fn major_version() {

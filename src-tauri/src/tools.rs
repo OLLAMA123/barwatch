@@ -258,50 +258,134 @@ pub fn keep_awake(display: bool, secs: Option<u64>) -> std::io::Result<Child> {
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
 }
 
-// ---------------------------------------------------------------- root power helper
+// ---------------------------------------------------------------- power helper (LaunchDaemon)
 
-/// Pipe the root power helper reads commands from: in this user's private temp folder,
-/// owned by this user, mode 0600.
-pub fn helper_fifo() -> std::path::PathBuf {
-    std::env::temp_dir().join("barwatch-power.fifo")
+/// launchd label of the power helper; also names its files.
+pub const HELPER_LABEL: &str = "io.github.ollama123.barwatch.power";
+
+fn helper_plist() -> String {
+    format!("/Library/LaunchDaemons/{HELPER_LABEL}.plist")
 }
 
-/// Sends one command to the running helper; `false` when no helper is listening.
+fn helper_script() -> String {
+    format!("/Library/PrivilegedHelperTools/{HELPER_LABEL}.sh")
+}
+
+/// Pipe the helper reads commands from. Root's `/var/run`, recreated by the helper at every
+/// start and owned by the user who installed it (mode 0600), so only that user can talk to it.
+pub fn helper_fifo() -> String {
+    format!("/var/run/{HELPER_LABEL}.fifo")
+}
+
+/// Whether the helper is installed (it then starts with the Mac and needs no password again).
+pub fn helper_installed() -> bool {
+    std::path::Path::new(&helper_plist()).exists() && std::path::Path::new(&helper_script()).exists()
+}
+
+/// Sends one command line to the helper; `false` when it is not listening.
 pub fn helper_send(cmd: &str) -> bool {
+    helper_send_to(&helper_fifo(), cmd)
+}
+
+fn helper_send_to(path: &str, cmd: &str) -> bool {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     // Non-blocking: opening a pipe nobody reads fails at once instead of hanging.
     std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(helper_fifo())
+        .open(path)
         .and_then(|mut f| f.write_all(format!("{cmd}\n").as_bytes()))
         .is_ok()
 }
 
-/// The helper: switches sleep off and on and runs the lid actions, all allow-listed. Whatever
-/// happens, it restores normal sleep and exits once Barwatch (`$2`) is gone. `read`, `kill`
-/// and `case` are shell builtins, so an idle helper wakes every 2 s without spawning anything.
-const HELPER: &str = "exec 3<>\"$1\"; while kill -0 \"$2\" 2>/dev/null; do if read -t 2 -u 3 c; then case $c in \
-    nosleep) /usr/bin/pmset -a disablesleep 1;; sleep) /usr/bin/pmset -a disablesleep 0;; \
-    poweroff) /usr/bin/pmset -a disablesleep 0; /sbin/shutdown -h now;; \
-    reboot) /usr/bin/pmset -a disablesleep 0; /sbin/shutdown -r now;; \
-    hard) /usr/bin/pmset -a disablesleep 0; /bin/sync; /sbin/halt -q;; \
-    hard-restart) /usr/bin/pmset -a disablesleep 0; /bin/sync; /sbin/reboot -q;; \
-    quit) break;; esac; fi; done; /usr/bin/pmset -a disablesleep 0; /bin/rm -f \"$1\"";
+/// The helper, a LaunchDaemon run by root. It understands six allow-listed commands and nothing
+/// else: `nosleep <pid>` switches sleep off while that process (Barwatch) lives, `sleep`
+/// switches it back on, and the four lid actions. Sleep is switched back on at every start
+/// (boot, crash restart) and as soon as the owning process is gone. An idle helper only runs
+/// shell builtins (`read`, `kill`, `case`), so it costs nothing while it waits.
+/// `$1` = uid allowed to send commands, `$2` = pipe path.
+const HELPER: &str = r#"#!/bin/bash
+# Barwatch power helper. Installed and removed from Barwatch's Lid action settings.
+U=$1; F=${2:-/var/run/io.github.ollama123.barwatch.power.fifo}
+case $U in ''|*[!0-9]*) exit 1;; esac
+restore() { /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1; }
+/bin/rm -f "$F"; /usr/bin/mkfifo -m 600 "$F" && /usr/sbin/chown "$U" "$F" || exit 1
+exec 3<>"$F"
+restore; owner=
+while :; do
+  if read -t 5 -u 3 c; then
+    case $c in
+      "nosleep "*) p=${c#nosleep }
+        case $p in ''|*[!0-9]*) ;; *) if [ "$owner" != "$p" ]; then owner=$p; /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1; fi;; esac;;
+      sleep) owner=; restore;;
+      poweroff) restore; /sbin/shutdown -h now;;
+      reboot) restore; /sbin/shutdown -r now;;
+      hard) restore; /bin/sync; /sbin/halt -q;;
+      hard-restart) restore; /bin/sync; /sbin/reboot -q;;
+      quit) restore; exit 0;;
+    esac
+  fi
+  if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then owner=; restore; fi
+done
+"#;
 
-/// Starts the root power helper through macOS's administrator dialog. One password per
-/// Barwatch run covers keep-awake with the lid closed and arming the lid action.
-pub fn helper_start(pid: u32) -> Result<(), String> {
-    let path = helper_fifo();
-    let f = path
-        .to_str()
-        .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
-        .ok_or("unsupported temporary folder path")?;
+fn helper_plist_xml(uid: u32) -> String {
+    let (label, script, fifo) = (HELPER_LABEL, helper_script(), helper_fifo());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>{script}</string><string>{uid}</string><string>{fifo}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+</dict></plist>
+"#
+    )
+}
+
+/// Installs the helper with one administrator password. It stays installed (and starts with
+/// the Mac), so arming the lid action never asks again.
+pub fn helper_install() -> Result<(), String> {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
+    let dir = std::env::temp_dir().join(format!("barwatch-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let (sh, pl) = (dir.join("helper.sh"), dir.join("helper.plist"));
+    std::fs::write(&sh, HELPER).and_then(|_| std::fs::write(&pl, helper_plist_xml(uid))).map_err(|e| e.to_string())?;
+    let (shs, pls) = (sh.to_string_lossy().into_owned(), pl.to_string_lossy().into_owned());
+    if ![&shs, &pls].iter().all(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))) {
+        return Err("unsupported temporary folder path".into());
+    }
+    let res = crate::dns::admin(&format!(
+        "/bin/mkdir -p /Library/PrivilegedHelperTools && \
+         /usr/bin/install -o root -g wheel -m 755 {shs} {script} && \
+         /usr/bin/install -o root -g wheel -m 644 {pls} {plist} && \
+         (/bin/launchctl bootout system/{HELPER_LABEL} 2>/dev/null; true) && \
+         /bin/launchctl bootstrap system {plist}",
+        script = helper_script(),
+        plist = helper_plist(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    res.map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })?;
+    // launchd starts it at once; wait for its pipe.
+    for _ in 0..40 {
+        if helper_send("ping") {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("the helper was installed but did not start".into())
+}
+
+/// Removes the helper (one administrator password) and switches sleep back on.
+pub fn helper_uninstall() -> Result<(), String> {
     crate::dns::admin(&format!(
-        "/bin/rm -f {f}; /usr/bin/mkfifo -m 600 {f} && /usr/sbin/chown {uid} {f} || exit 1; \
-         /usr/bin/nohup /bin/bash -c '{HELPER}' barwatch-power {f} {pid} </dev/null >/dev/null 2>&1 &"
+        "/bin/launchctl bootout system/{HELPER_LABEL} 2>/dev/null; /bin/rm -f {} {} {}; /usr/bin/pmset -a disablesleep 0",
+        helper_plist(),
+        helper_script(),
+        helper_fifo()
     ))
     .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })
 }
@@ -441,56 +525,39 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Runs the helper script unprivileged (its `pmset` calls just fail) and only ever sends
-    /// `ping` and `quit`: it must end on `quit`, remove its pipe, and end when its owner dies.
+    /// Runs the helper script unprivileged (its `pmset` calls just fail) with a private pipe and
+    /// only ever sends harmless commands: it must ignore junk, then end on `quit`.
     #[test]
-    fn power_helper_obeys_quit_and_its_owner() {
-        use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+    fn power_helper_ignores_junk_and_quits() {
+        use std::fs;
         let dir = std::env::temp_dir().join(format!("bw-helper-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join("p.fifo");
-        let start = |owner: u32| {
-            assert!(Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap().success());
-            Command::new("/bin/bash")
-                .args(["-c", HELPER, "test"])
-                .arg(&fifo)
-                .arg(owner.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        let ends_within = |c: &mut Child, secs: u64| {
-            let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(secs) {
-                if c.try_wait().unwrap().is_some() {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        let fifo = dir.join("p.fifo").to_string_lossy().into_owned();
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let mut h = Command::new("/bin/bash")
+            .args(["-c", HELPER, "helper", &uid.to_string(), &fifo])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut sent = false;
+        for _ in 0..60 {
+            if helper_send_to(&fifo, "ping\nnosleep abc\nnosleep 12x\n$(id)\nquit") {
+                sent = true;
+                break;
             }
-            let _ = c.kill();
-            false
-        };
-        let send = |path: &Path, cmd: &str| {
-            for _ in 0..50 {
-                if let Ok(mut f) = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path) {
-                    return f.write_all(cmd.as_bytes()).is_ok();
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            false
-        };
-
-        let mut h = start(std::process::id());
-        assert!(send(&fifo, "ping\nbogus\nquit\n"));
-        assert!(ends_within(&mut h, 5), "helper ignored quit");
-        assert!(!fifo.exists(), "helper left its pipe behind");
-
-        let mut owner = Command::new("/bin/sleep").arg("1").spawn().unwrap();
-        let mut h = start(owner.id());
-        owner.wait().unwrap();
-        assert!(ends_within(&mut h, 6), "helper outlived its owner");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sent, "helper never opened its pipe");
+        let t0 = Instant::now();
+        while h.try_wait().unwrap().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(8), "helper ignored quit");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let plist = helper_plist_xml(501);
+        assert!(plist.contains("<string>501</string>") && plist.contains(HELPER_LABEL));
         let _ = fs::remove_dir_all(dir);
     }
 

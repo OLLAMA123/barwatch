@@ -106,7 +106,8 @@ fn main() {
             let anchor = args.iter().position(|a| a == "--anchor").and_then(|j| args.get(j + 1)).and_then(|s| ui::parse_anchor(s));
             let focus = args.iter().position(|a| a == "--focus").and_then(|j| args.get(j + 1)).map(String::as_str);
             let material = args.iter().position(|a| a == "--material").and_then(|j| args.get(j + 1)).map_or("glass", String::as_str);
-            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material);
+            let keep = args.iter().position(|a| a == "--keep").and_then(|j| args.get(j + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
+            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material, keep);
         }
         Some("--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("barwatch {}", env!("CARGO_PKG_VERSION")),

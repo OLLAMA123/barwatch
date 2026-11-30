@@ -324,6 +324,22 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
                         disc(x + cx * S, mid, if big { 2.1 * S } else { 1.5 * S }, if big { 1.0 } else { 0.55 });
                     }
                 }
+                "line" => {
+                    // A slim bar that leans when revealed.
+                    let (top, bottom) = if *open { (12.5, 5.5) } else { (9.0, 9.0) };
+                    stroke(&polyline(&[(x + 9.0 * S - (top - 9.0) * S, 15.0 * S), (x + 9.0 * S + (bottom - 9.0) * S, 3.0 * S)]), 2.6, 1.0);
+                }
+                "circle" => {
+                    let ring = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+                        NSPoint::new(x + 3.0 * S, mid - 6.0 * S),
+                        NSSize::new(12.0 * S, 12.0 * S),
+                    ));
+                    if *open {
+                        stroke(&ring, 2.2, 1.0);
+                    } else {
+                        disc(x + 9.0 * S, mid, 6.0 * S, 1.0);
+                    }
+                }
                 "eye" => {
                     let eye = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
                         NSPoint::new(x + 2.0 * S, mid - 4.4 * S),
@@ -347,6 +363,44 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
             }
         }
         Part::Separator => fill_rrect(x, mid - 5.0 * S, 1.0, 10.0 * S, 0.5, 0.28),
+    }
+}
+
+/// An app's icon as a `px` × `px` PNG (for the layout editor). `icon` is an `NSImage`.
+pub fn icon_png(icon: &AnyObject, px: usize) -> Option<Vec<u8>> {
+    use objc2::msg_send;
+    // SAFETY: standard RGBA bitmap rep; the NSImage draw call and the PNG export are documented
+    // AppKit messages on live objects; the NSData bytes are copied before it is released.
+    unsafe {
+        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            px as isize,
+            px as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )?;
+        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&ctx));
+        let to = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(px as f64, px as f64));
+        let all = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0));
+        let _: () = msg_send![icon, drawInRect: to, fromRect: all, operation: NSCompositingOperation::SourceOver, fraction: 1.0f64];
+        ctx.flushGraphics();
+        NSGraphicsContext::restoreGraphicsState_class();
+        let props = NSDictionary::<NSString, AnyObject>::new();
+        let data: *mut AnyObject = msg_send![&*rep, representationUsingType: 4usize, properties: &*props]; // NSBitmapImageFileTypePNG
+        if data.is_null() {
+            return None;
+        }
+        let len: usize = msg_send![data, length];
+        let bytes: *const u8 = msg_send![data, bytes];
+        (!bytes.is_null() && len > 0).then(|| std::slice::from_raw_parts(bytes, len).to_vec())
     }
 }
 
@@ -469,7 +523,7 @@ mod tests {
 
     #[test]
     fn glyph_changes_with_state() {
-        for s in ["chevron", "arrow", "dots", "eye"] {
+        for s in ["chevron", "arrow", "dots", "eye", "line", "circle"] {
             let (a, b) =
                 (compose(&[Part::Glyph { style: s.into(), open: false }]), compose(&[Part::Glyph { style: s.into(), open: true }]));
             assert_ne!(a.rgba, b.rgba, "{s}");
