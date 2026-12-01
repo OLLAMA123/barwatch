@@ -218,12 +218,20 @@ pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ct
             None => dash("No temperature sensor"),
         },
         "wifi" => match &s.wifi {
-            Some(w) => Face {
+            Some(w) if w.connected() => Face {
                 parts: vec![Part::Signal(w.bars()), block(cfg, label, w.rssi.to_string(), "-100")],
-                tip: format!("Wi-Fi {} dBm, {:.0} Mbit/s", w.rssi, w.tx_rate),
+                tip: format!(
+                    "Wi-Fi {}{} dBm, {:.0} Mbit/s",
+                    w.ssid.as_deref().map(|n| format!("{n} · ")).unwrap_or_default(),
+                    w.rssi,
+                    w.tx_rate
+                ),
             },
-            // Wi-Fi is only read while the dashboard is open, so the bar shows a dash until then.
-            None => Face { parts: vec![Part::Signal(0), block(cfg, label, "—".into(), "-100")], tip: "Wi-Fi".into() },
+            Some(w) if w.on => {
+                Face { parts: vec![Part::Signal(0), block(cfg, label, "—".into(), "-100")], tip: "Wi-Fi is on, not connected".into() }
+            }
+            Some(_) => Face { parts: vec![Part::Signal(0), block(cfg, label, "Off".into(), "-100")], tip: "Wi-Fi is off".into() },
+            None => Face { parts: vec![Part::Signal(0), block(cfg, label, "—".into(), "-100")], tip: "No Wi-Fi".into() },
         },
         "clock" => {
             let (city, time) = &ctx.clock;
@@ -283,6 +291,8 @@ pub fn item_modules(cfg: &Settings) -> Vec<String> {
 struct Item {
     module: String,
     tray: TrayIcon<Wry>,
+    /// What the picture was drawn from: unchanged parts skip the AppKit drawing entirely.
+    parts: Vec<Part>,
     picture: u64,
     tip: String,
     tip_at: Instant,
@@ -350,7 +360,7 @@ pub fn rebuild(app: &AppHandle, bar: &mut Bar, cfg: &Settings, menu: &Menu<Wry>)
             builder = builder.menu(menu);
         }
         let tray = builder.build(app)?;
-        bar.items.push(Item { module: module.clone(), tray, picture: key, tip: f.tip, tip_at: Instant::now() });
+        bar.items.push(Item { module: module.clone(), tray, parts: f.parts, picture: key, tip: f.tip, tip_at: Instant::now() });
     }
     bar.items.reverse();
     Ok(())
@@ -361,14 +371,17 @@ pub fn rebuild(app: &AppHandle, bar: &mut Bar, cfg: &Settings, menu: &Menu<Wry>)
 pub fn update(bar: &mut Bar, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) {
     for it in &mut bar.items {
         let f = face_for(&it.module, cfg, s, v, ctx);
-        let img = widget::compose(&f.parts);
-        let key = hash(&img.rgba);
-        if key != it.picture {
-            let t0 = Instant::now();
-            let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
-            ICON_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-            ICON_N.fetch_add(1, Relaxed);
-            it.picture = key;
+        if f.parts != it.parts {
+            let img = widget::compose(&f.parts);
+            let key = hash(&img.rgba);
+            if key != it.picture {
+                let t0 = Instant::now();
+                let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+                ICON_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                ICON_N.fetch_add(1, Relaxed);
+                it.picture = key;
+            }
+            it.parts = f.parts;
         }
         if it.tip != f.tip && it.tip_at.elapsed() >= TIP_EVERY {
             let _ = it.tray.set_tooltip(Some(f.tip.as_str()));
@@ -403,12 +416,17 @@ pub fn debug_rects(bar: &Bar) -> String {
 /// Shows `paused` on the first value item while sampling is paused. Main thread.
 pub fn mark_paused(bar: &mut Bar) {
     if let Some(it) = bar.items.iter_mut().find(|i| i.module != CHEVRON) {
-        let img = widget::compose(&[Part::Value { text: "paused".into(), reserve: "paused" }]);
+        let parts = vec![Part::Value { text: "paused".into(), reserve: "paused" }];
+        if parts == it.parts {
+            return;
+        }
+        let img = widget::compose(&parts);
         let key = hash(&img.rgba);
         if key != it.picture {
             let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
             it.picture = key;
         }
+        it.parts = parts;
     }
 }
 
@@ -481,6 +499,25 @@ mod tests {
             let f = face(m, &cfg, &Snapshot::default(), &ping::View::default(), &ctx);
             assert!(f.parts.iter().any(|p| matches!(p, Part::Mini { value, .. } if value == "—")), "{m}: {:?}", f.parts);
         }
+    }
+
+    #[test]
+    fn wifi_face_states() {
+        use crate::wifi::Wifi;
+        let (cfg, ctx) = (Settings::default(), Ctx::default());
+        let value = |w: Option<Wifi>| {
+            let s = Snapshot { wifi: w, ..Snapshot::default() };
+            let f = face("wifi", &cfg, &s, &ping::View::default(), &ctx);
+            let v = f.parts.iter().find_map(|p| match p {
+                Part::Mini { value, .. } | Part::Value { text: value, .. } => Some(value.clone()),
+                _ => None,
+            });
+            (v.unwrap_or_default(), f.parts.contains(&Part::Signal(0)))
+        };
+        assert_eq!(value(Some(Wifi { on: true, rssi: -50, ..Wifi::default() })), ("-50".to_string(), false));
+        assert_eq!(value(Some(Wifi { on: true, ..Wifi::default() })), ("—".to_string(), true));
+        assert_eq!(value(Some(Wifi::default())), ("Off".to_string(), true));
+        assert_eq!(value(None), ("—".to_string(), true));
     }
 
     #[test]

@@ -203,6 +203,23 @@ html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var
 .signal { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }
 .signal i { width: 3px; border-radius: 1.5px; background: currentColor; opacity: .25; }
 .signal i.on { opacity: 1; }
+/* Wi-Fi card */
+.wf { display: flex; align-items: center; gap: 13px; }
+.wfn { flex: 1; min-width: 0; line-height: 1.25; }
+.wfn b { display: block; font-size: 15px; font-weight: 650; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wfn b .mut { font-weight: 550; }
+.wfn small { display: block; margin-top: 1px; font-size: 11.5px; color: var(--fg2); font-variant-numeric: tabular-nums; }
+.signal.lg { height: 24px; gap: 3px; color: var(--wifi-a); flex: none; }
+.signal.lg i { width: 5px; border-radius: 2px; transition: opacity .3s; }
+.signal.lg i:nth-child(1) { height: 8px; } .signal.lg i:nth-child(2) { height: 13px; } .signal.lg i:nth-child(3) { height: 18px; } .signal.lg i:nth-child(4) { height: 24px; }
+.signal.lg.off { color: var(--fg3); }
+.link.inline { padding: 0; font-size: 13px; font-weight: 600; }
+.link:hover { text-decoration: underline; }
+.sw.sm { width: 38px; height: 23px; }
+.sw.sm::after { width: 19px; height: 19px; }
+.sw.sm:active::after { width: 24px; }
+.sw.sm:checked::after { transform: translateX(15px); }
+.sw.sm:checked:active::after { transform: translateX(10px); }
 .link { border: 0; background: none; color: var(--accent); font-size: 12px; padding: 9px 0 0; font-weight: 500; }
 .banner { display: flex; align-items: center; gap: 10px; padding: 12px 15px; border-radius: var(--r); background: linear-gradient(160deg, rgba(255, 176, 0, .30), rgba(255, 176, 0, .16)); box-shadow: var(--rim), var(--lift); }
 .banner.bad { background: linear-gradient(160deg, rgba(255, 69, 58, .28), rgba(255, 69, 58, .14)); }
@@ -252,6 +269,8 @@ body.settings-body { background: var(--bg); }
 .nav.on { background: var(--lens); box-shadow: var(--rim), 0 3px 10px rgba(0, 0, 0, .12); font-weight: 650; }
 .nav .ib { width: 22px; height: 22px; font-size: 16px; color: var(--fg2); }
 .nav.on .ib { color: var(--accent); }
+/* System Settings style: a white glyph on a coloured rounded tile */
+.nav .ib.tile, .nav.on .ib.tile { width: 26px; height: 26px; border-radius: 7px; font-size: 15px; color: #fff; background: linear-gradient(180deg, color-mix(in srgb, var(--t) 86%, #fff), var(--t)); box-shadow: inset 0 .5px 0 rgba(255, 255, 255, .35), 0 1px 2px rgba(0, 0, 0, .16); }
 .content { overflow-y: auto; padding: 14px 10px 40px 8px; border-radius: 26px; }
 .content::-webkit-scrollbar { width: 10px; }
 .content::-webkit-scrollbar-thumb { background: var(--fg3); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
@@ -306,11 +325,11 @@ body.settings-body { background: var(--bg); }
 .lane.over { outline-color: var(--accent, #0a84ff); background: rgba(10,132,255,.10); }
 .lane-h { font-weight: 600; font-size: 12.5px; }
 .lane > small { color: var(--fg2); font-size: 11px; margin-bottom: 2px; }
-.chip { display: flex; align-items: center; gap: 7px; padding: 4px 4px 4px 6px; border-radius: 8px; background: var(--card, rgba(255,255,255,.7)); font-size: 12.5px; cursor: grab; user-select: none; }
-.chip:focus-visible { outline: 2px solid var(--accent, #0a84ff); }
-.chip.drag { opacity: .45; }
-.chip .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chip .btn.mini { padding: 0 7px; min-height: 20px; }
+.achip { display: flex; align-items: center; gap: 7px; padding: 4px 4px 4px 6px; border-radius: 9px; background: var(--glass-solid); box-shadow: var(--rim), 0 1px 2px rgba(0, 0, 0, .06); font-size: 12.5px; cursor: grab; user-select: none; }
+.achip:focus-visible { outline: 2px solid var(--accent); }
+.achip.drag { opacity: .45; }
+.achip .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.achip .btn.mini { padding: 0 7px; min-height: 20px; }
 input.find { width: 100%; margin-top: 10px; }
 .list.applist button.app { display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 2px; border-radius: 7px; color: inherit; font: inherit; cursor: pointer; }
 .applist .app:hover, .applist .app:focus-visible { background: rgba(127,127,127,.12); }

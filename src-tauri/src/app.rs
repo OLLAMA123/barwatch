@@ -10,7 +10,7 @@ use crate::{
     ping::lock,
     rpc,
     settings::{HideSettings, LidSettings, Settings},
-    stats, tools, ui,
+    stats, tools, ui, wifi,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -218,6 +218,8 @@ struct AwakeRt {
     by_trigger: bool,
     /// Triggers stay quiet after a manual stop or the low-battery limit, until their condition clears.
     blocked: bool,
+    /// The block came from the low-battery limit: plugging in lifts it too.
+    blocked_by_battery: bool,
     end: Option<Instant>,
     started: Option<Instant>,
     sessions: u32,
@@ -669,6 +671,7 @@ fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
         rt.end = secs.filter(|_| on).map(|s| Instant::now() + Duration::from_secs(s));
         if !by_trigger {
             rt.blocked = false;
+            rt.blocked_by_battery = false;
         }
     }
     if on {
@@ -709,7 +712,9 @@ fn awake_stop(app: &AppHandle) {
     awake_kill(&st);
     let by_trigger = lock(&st.awake_rt).by_trigger;
     if by_trigger {
-        lock(&st.awake_rt).blocked = true;
+        let mut rt = lock(&st.awake_rt);
+        rt.blocked = true;
+        rt.blocked_by_battery = false;
     }
     awake_finish(&st, "You stopped it.");
     sync_nosleep(app);
@@ -758,7 +763,11 @@ fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snap
     let batt = snap.battery.as_ref();
     if a.low_battery > 0 && awake_on(st) && batt.is_some_and(|b| !b.plugged && b.percent <= a.low_battery as f32) {
         awake_kill(st);
-        lock(&st.awake_rt).blocked = true;
+        {
+            let mut rt = lock(&st.awake_rt);
+            rt.blocked = true;
+            rt.blocked_by_battery = true;
+        }
         awake_finish(st, "The battery is low.");
     }
     if a.max_temp_c > 0 && awake_on(st) && snap.cpu_temp.is_some_and(|t| t >= a.max_temp_c as f32) {
@@ -774,8 +783,10 @@ fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snap
         || apps_running(st, &a.apps);
     let (blocked, by_trigger) = {
         let mut rt = lock(&st.awake_rt);
-        if !want || batt.is_some_and(|b| b.plugged) {
+        // A manual stop holds until the triggers clear; the low-battery stop also ends on the charger.
+        if !want || rt.blocked_by_battery && batt.is_some_and(|b| b.plugged) {
             rt.blocked = false;
+            rt.blocked_by_battery = false;
         }
         (rt.blocked, rt.by_trigger)
     };
@@ -843,7 +854,8 @@ fn spawn_sampler(app: AppHandle) {
                         gpu: has("gpu"),
                         battery: has("batt") || aw.low_battery > 0 || aw.on_power || aw.battery_above > 0 || cfg.battery_interval_s > 0,
                         temps: has("temp") || aw.max_temp_c > 0,
-                        wifi: !aw.wifi.is_empty(),
+                        // The Wi-Fi module itself, or the network trigger (which needs the name).
+                        wifi: has("wifi") || !aw.wifi.is_empty(),
                         detail: ui,
                     };
                     // Drains whatever the system frameworks autorelease on this run-loop-less thread.
@@ -1347,6 +1359,14 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
             sync_mouse(&a, &cfg);
         });
     }
+    if old.awake.wifi.is_empty() && !new.awake.wifi.is_empty() {
+        let a = app.clone();
+        thread::spawn(move || {
+            if wifi::location::status() == "ask" {
+                let _ = a.run_on_main_thread(wifi::location::request);
+            }
+        });
+    }
     #[cfg(target_os = "macos")]
     if old.dock_icon != new.dock_icon {
         let _ = app.set_dock_visibility(new.dock_icon);
@@ -1530,10 +1550,15 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 let running = rt.started.filter(|_| rt.active).map_or(0, |t| t.elapsed().as_secs());
                 (rt.by_trigger, (rt.sessions, rt.total_secs + running))
             };
+            // One statement per lock: guards made inside the struct literal below would live to the
+            // end of it, and `lid_view` locks `cfg` again (a self-deadlock that froze the dashboard).
+            let snap = lock(&st.snap).clone();
+            let ping = lock(&st.ping).view();
+            let paused = lock(&st.cfg).paused;
             to_json(Dash {
-                snap: lock(&st.snap).clone(),
-                ping: lock(&st.ping).view(),
-                paused: lock(&st.cfg).paused,
+                snap,
+                ping,
+                paused,
                 version: env!("CARGO_PKG_VERSION"),
                 awake: awake_on(&st),
                 awake_left: awake_left(&st),
@@ -1576,7 +1601,22 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         "wifi_power" => {
             let on = bool_arg(&args, "on")?;
             blocking(move || tools::wifi_power(on)).await??;
+            st.wake();
             Ok(Value::Null)
+        }
+        // Lets Barwatch read the Wi-Fi network name: the system prompt, or the settings pane
+        // once it was answered (or Location Services are off).
+        "wifi_name_access" => {
+            let status = blocking(wifi::location::status).await?;
+            if status == "ask" {
+                on_main(app, wifi::location::request).await;
+                to_json("asked")
+            } else if status == "allowed" {
+                to_json("allowed")
+            } else {
+                open_with_system(wifi::location::SETTINGS_URL)?;
+                to_json("settings")
+            }
         }
         "update_check" => to_json(blocking(|| tools::check_update(env!("CARGO_PKG_VERSION"))).await??),
         "update_install" => to_json(update_now(app).await?.unwrap_or_else(|| "up to date".into())),
@@ -1832,6 +1872,11 @@ pub fn run() {
             let _ = st.menu.set(parts);
             handle.on_menu_event(|app, ev| on_menu(app, ev.id().as_ref()));
             rpc::serve(handle.clone());
+            // The login item stores the app's path: re-point it at this copy, which may have moved.
+            let auto = handle.autolaunch();
+            if auto.is_enabled().unwrap_or(false) {
+                let _ = auto.enable();
+            }
             spawn_sampler(handle.clone());
             spawn_updater(&handle);
             #[cfg(target_os = "macos")]

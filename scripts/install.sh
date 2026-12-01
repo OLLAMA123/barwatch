@@ -8,7 +8,13 @@
 set -euo pipefail
 repo=OLLAMA123/barwatch
 bundle_id=io.github.ollama123.barwatch
+# Update the copy that is already installed (also in ~/Applications), so the login item and
+# permissions keep pointing at it.
 dest=${BARWATCH_DEST:-/Applications}
+if [ -z "${BARWATCH_DEST:-}" ] && [ ! -d "/Applications/Top Frame.app" ] && [ ! -d /Applications/Barwatch.app ] &&
+  { [ -d "$HOME/Applications/Top Frame.app" ] || [ -d "$HOME/Applications/Barwatch.app" ]; }; then
+  dest="$HOME/Applications"
+fi
 api=$(curl -fsSL -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/releases/latest")
 asset() { printf '%s\n' "$api" | grep -o "\"browser_download_url\": *\"[^\"]*$1\"" | head -n 1 | sed 's/.*"\(https[^"]*\)"$/\1/'; }
 zip_url=$(asset 'macOS.zip'); sums_url=$(asset 'SHA256SUMS.txt')
@@ -43,10 +49,9 @@ mkdir -p "$dest"
 staged=$(mktemp -d "$dest/.barwatch-install.XXXXXXXX")
 ditto "$source_app" "$staged/new.app"
 xattr -dr com.apple.quarantine "$staged/new.app" 2>/dev/null || true
-if [ "$dest" = /Applications ]; then
-  osascript -e "quit app id \"$bundle_id\"" >/dev/null 2>&1 || true
-  pkill -x barwatch >/dev/null 2>&1 || true
-fi
+# A running copy (wherever it lives) would keep the old version alive and block the new one.
+osascript -e "quit app id \"$bundle_id\"" >/dev/null 2>&1 || true
+pkill -x barwatch >/dev/null 2>&1 || true
 if [ -e "$target" ] || [ -L "$target" ]; then
   mv "$target" "$staged/previous.app"
 fi
