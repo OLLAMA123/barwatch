@@ -115,6 +115,7 @@ Alerts (CPU, memory pressure, disk space, battery, temperature, latency, loss, o
 ```bash
 barwatch toggle | hide | reveal | reveal-all | open | settings
 barwatch awake on | off          barwatch timer 25 | stop
+barwatch charge 80 | off | full  (battery charge limit)
 barwatch pause | resume | status | quit
 open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 ```
@@ -123,8 +124,14 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 
 - Sessions of 15 min to 8 h or open-ended, from the dashboard, the menu (**Keep awake for…**), `barwatch awake 30` or `barwatch://awake?minutes=30`.
 - Option to let the display sleep while the Mac stays awake; notifications when a session starts or ends; start a session at launch.
-- **Triggers**: stay awake while on the power adapter, while the battery is above a level, while the CPU is busy, while chosen apps run, or on chosen Wi-Fi networks. Stopping by hand pauses the trigger until its condition clears.
+- **Triggers**: stay awake while on the power adapter, while the battery is above a level, while the CPU is busy, while chosen apps run, on chosen Wi-Fi networks, while an external display is connected, or while a download or upload runs (held a minute after it slows). Stopping by hand pauses the trigger until its condition clears. The dashboard says which trigger keeps the Mac awake.
+- **AI agents**: stays awake while Claude Code, OpenCode, Kilo Code, Codex, Gemini CLI, Aider (or any command you list) is working, and lets the Mac sleep once it is done. "Working" is output in its terminal (they all animate a spinner while busy) or 2% CPU or more from the agent and everything it started (builds, tests); "done" is quiet for 1-30 minutes. Then a notification ("Claude Code finished"), and optionally the display or the whole Mac goes to sleep. Agents can keep working with the lid closed (power helper). The screen may sleep while an agent works. One process scan every 5 s, in-process (no `pgrep`), about 2 ms.
 - **End on low battery**, countdown, and session count / time since launch.
+
+### Charge limit (from AlDente)
+
+- Stop charging at 80, 85, 90 or 95% (Tools tab, or `barwatch charge 80`), or charge to 100% once before a trip (`barwatch charge full`).
+- Uses macOS's own charge limit (macOS 26.4 or later on Mac laptops): recent firmware dropped the SMC keys AlDente-style tools write, and the limit now lives in macOS's power daemon. So it holds while the Mac sleeps and while Top Frame is not running, and needs no administrator password or helper. The private framework is only loaded by a short-lived child process, never by the menu bar process.
 
 ### Lid action (from Lidkill)
 
@@ -142,7 +149,8 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - **Quit** a process from the Processes tab (asks twice).
 - **Sleep display** and **Sleep Mac** buttons.
 - Temperature in °C or °F, network speeds in bytes or bits.
-- Speed test history, and click-to-copy for IP addresses.
+- **Speed test** measures download and upload one after the other, shows latency while each runs, grades bufferbloat (A+ to F), and explains what limits you: the Wi-Fi link (compared with its link speed, signal and band), the internet line, or latency under load. History of recent results, and click-to-copy for IP addresses.
+- **Data usage per app**: today, 7 or 30 days, from `nettop`'s per-connection counters every 5 s while traffic flows and once a minute when idle (about 20 ms of CPU each; the system's own per-socket statistics need an Apple-private entitlement). Helpers count for their app (Chrome's helpers as Chrome, WebKit's networking process as Safari). Local (loopback) traffic is ignored; connections that open and close between two readings show as "Other".
 
 ## Feature parity
 

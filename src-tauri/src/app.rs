@@ -6,10 +6,10 @@
 //! see `ui`), so it stays at roughly 20 MB no matter how often the dashboard was opened.
 
 use crate::{
-    alerts, bar, dns, fmt, hide, history, iokit, lid, mouse, ping,
+    agents, alerts, bar, charge, dns, fmt, hide, history, iokit, lid, mouse, ping,
     ping::lock,
     rpc,
-    settings::{HideSettings, LidSettings, Settings},
+    settings::{AwakeSettings, HideSettings, LidSettings, Settings},
     stats, tools, ui, wifi,
 };
 use serde::Serialize;
@@ -224,8 +224,16 @@ struct AwakeRt {
     started: Option<Instant>,
     sessions: u32,
     total_secs: u64,
-    /// Last app-trigger answer: `pgrep` runs at most every 10 s instead of every tick.
-    apps_seen: Option<(Instant, bool)>,
+    /// Last process scan (app and agent triggers); one runs at most every 5 s.
+    scan_at: Option<Instant>,
+    /// An app from the trigger list was running at the last scan.
+    apps_seen: bool,
+    /// AI coding agents seen at the scans, and whether each is working.
+    agents: agents::Agents,
+    /// Last time the network moved faster than the download trigger's threshold.
+    net_busy_at: Option<Instant>,
+    /// Why the running trigger session runs ("Claude Code is working").
+    why: String,
     /// The password dialog was cancelled: this session runs without lid-closed mode.
     lid_refused: bool,
 }
@@ -276,12 +284,14 @@ fn awake_kill(st: &AppState) {
 /// Sleep must stay off while the lid action is armed (it acts with the lid shut) or while a
 /// keep-awake session you started should survive closing the lid.
 fn want_nosleep(st: &AppState) -> bool {
-    let awake_lid = lock(&st.cfg).awake.lid;
-    lock(&st.lid).armed
-        || awake_lid && {
-            let rt = lock(&st.awake_rt);
-            rt.active && !rt.by_trigger && !rt.lid_refused
-        }
+    let (awake_lid, agent_lid, idle) = {
+        let c = lock(&st.cfg);
+        (c.awake.lid, c.awake.agents && c.awake.agent_lid, agent_idle(&c.awake))
+    };
+    lock(&st.lid).armed || {
+        let rt = lock(&st.awake_rt);
+        !rt.lid_refused && (awake_lid && rt.active && !rt.by_trigger || agent_lid && rt.agents.working(idle))
+    }
 }
 
 /// Brings `pmset disablesleep` in line with `want_nosleep` through the power helper. The first
@@ -655,10 +665,16 @@ fn lid_view(st: &AppState) -> LidView {
 
 /// Starts (or restarts) a session: `secs` of `None` runs until stopped.
 fn awake_start(app: &AppHandle, secs: Option<u64>, by_trigger: bool) {
+    let display = lock(&app.state::<AppState>().cfg).awake.display;
+    awake_start_with(app, secs, by_trigger, display);
+}
+
+/// `display`: also keep the screen on. Background work (an agent, a download) lets it sleep.
+fn awake_start_with(app: &AppHandle, secs: Option<u64>, by_trigger: bool, display: bool) {
     let st = app.state::<AppState>();
     let cfg = lock(&st.cfg).awake.clone();
     awake_kill(&st);
-    *lock(&st.awake) = tools::keep_awake(cfg.display, secs).ok();
+    *lock(&st.awake) = tools::keep_awake(display, secs).ok();
     let on = awake_on(&st);
     {
         let mut rt = lock(&st.awake_rt);
@@ -736,18 +752,39 @@ fn awake_set(app: &AppHandle, on: bool) {
     }
 }
 
-fn apps_running(st: &AppState, apps: &[String]) -> bool {
-    if apps.is_empty() {
-        return false;
+fn agent_idle(a: &AwakeSettings) -> Duration {
+    Duration::from_secs(u64::from(a.agent_idle_min) * 60)
+}
+
+/// The app and agent triggers from one process scan (no child processes), at most every 5 s.
+/// Returns (an app from the list runs, an agent works, agents that just finished).
+fn proc_triggers(st: &AppState, a: &AwakeSettings) -> (bool, bool, Vec<String>) {
+    let idle = agent_idle(a);
+    let mut rt = lock(&st.awake_rt);
+    if !a.agents {
+        rt.agents = agents::Agents::default();
     }
-    if let Some((t, v)) = lock(&st.awake_rt).apps_seen {
-        if t.elapsed() < Duration::from_secs(10) {
-            return v;
+    let mut finished = vec![];
+    if (a.agents || !a.apps.is_empty()) && rt.scan_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        rt.scan_at = Some(Instant::now());
+        let table = agents::scan();
+        rt.apps_seen = agents::any_named(&table, &a.apps);
+        if a.agents {
+            finished = rt.agents.update(&table, &a.agent_names, idle);
         }
     }
-    let v = apps.iter().any(|n| tools::process_running(n));
-    lock(&st.awake_rt).apps_seen = Some((Instant::now(), v));
-    v
+    finished.dedup();
+    (rt.apps_seen && !a.apps.is_empty(), a.agents && rt.agents.working(idle), finished)
+}
+
+fn join_names(v: &[String]) -> String {
+    let mut v: Vec<String> = v.iter().map(|n| agents::label(n)).collect();
+    v.dedup();
+    match v.len() {
+        0 => String::new(),
+        1 => v.remove(0),
+        _ => format!("{} and {}", v[..v.len() - 1].join(", "), v[v.len() - 1]),
+    }
 }
 
 /// Once per sampler tick: sessions that ran out, the battery and heat limits and the triggers.
@@ -775,12 +812,43 @@ fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snap
         lock(&st.awake_rt).blocked = true;
         awake_finish(st, "The Mac got too hot.");
     }
-    let want = a.timer && timer_on
-        || a.on_power && batt.is_some_and(|b| b.plugged)
-        || a.battery_above > 0 && batt.is_some_and(|b| b.percent >= a.battery_above as f32)
-        || a.cpu_above > 0 && snap.cpu >= a.cpu_above as f32
-        || snap.wifi.as_ref().and_then(|w| w.ssid.as_deref()).is_some_and(|s| a.wifi.iter().any(|n| n == s))
-        || apps_running(st, &a.apps);
+    let (apps_on, agents_on, finished) = proc_triggers(st, a);
+    let net_on = a.net_kbps > 0 && {
+        let mut rt = lock(&st.awake_rt);
+        if snap.net_down + snap.net_up >= f64::from(a.net_kbps) * 1000.0 {
+            rt.net_busy_at = Some(Instant::now());
+        }
+        // Held for a minute: a download pauses between files and chunks.
+        rt.net_busy_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    };
+    let working = {
+        let rt = lock(&st.awake_rt);
+        let names: Vec<String> = rt.agents.view(agent_idle(a)).into_iter().filter(|v| v.working).map(|v| v.name).collect();
+        let mut names = names;
+        names.dedup();
+        let verb = if names.len() > 1 { "are" } else { "is" };
+        format!("{} {verb}", names.join(", "))
+    };
+    let ssid = snap.wifi.as_ref().and_then(|w| w.ssid.as_deref());
+    // Every trigger with the reason the dashboard shows; the first true one names the session.
+    let fg = [
+        (a.timer && timer_on, "The timer runs".to_string()),
+        (a.on_power && batt.is_some_and(|b| b.plugged), "On the power adapter".to_string()),
+        (
+            a.battery_above > 0 && batt.is_some_and(|b| b.percent >= a.battery_above as f32),
+            format!("Battery at {}% or more", a.battery_above),
+        ),
+        (a.cpu_above > 0 && snap.cpu >= a.cpu_above as f32, format!("CPU at {}% or more", a.cpu_above)),
+        (ssid.is_some_and(|s| a.wifi.iter().any(|n| n == s)), format!("On Wi-Fi {}", ssid.unwrap_or(""))),
+        (apps_on, "An app from your list runs".to_string()),
+        (a.external_display && lid::external_displays() > 0, "An external display is connected".to_string()),
+    ];
+    // Background work: the Mac must stay up, the screen may sleep.
+    let bg = [(agents_on, format!("{working} working")), (net_on, "A download or upload is running".to_string())];
+    let want = fg.iter().chain(&bg).any(|(on, _)| *on);
+    let only_bg = !fg.iter().any(|(on, _)| *on);
+    lock(&st.awake_rt).why = fg.iter().chain(&bg).find(|(on, _)| *on).map(|(_, w)| w.clone()).unwrap_or_default();
+    let done = (!finished.is_empty()).then(|| format!("{} finished.", join_names(&finished)));
     let (blocked, by_trigger) = {
         let mut rt = lock(&st.awake_rt);
         // A manual stop holds until the triggers clear; the low-battery stop also ends on the charger.
@@ -792,10 +860,25 @@ fn awake_tick(app: &AppHandle, st: &AppState, cfg: &Settings, snap: &stats::Snap
     };
     let on = awake_on(st);
     if want && !on && !blocked {
-        awake_start(app, None, true);
+        awake_start_with(app, None, true, a.display && !only_bg);
     } else if !want && on && by_trigger {
         awake_kill(st);
-        awake_finish(st, "The trigger ended.");
+        match &done {
+            Some(d) => {
+                awake_finish(st, &format!("{d} Your Mac can sleep again."));
+                if a.agent_end_action != "none" {
+                    let _ = tools::power_now(&a.agent_end_action);
+                }
+            }
+            None => awake_finish(st, "The trigger ended."),
+        }
+        return;
+    }
+    // The session goes on (another trigger, or one you started): still say the agent is done.
+    if let Some(d) = done.filter(|_| a.notify) {
+        let why = lock(&st.awake_rt).why.clone();
+        let body = if awake_on(st) && !why.is_empty() { format!("Still awake: {why}.") } else { "Done.".to_string() };
+        alerts::notify(&d, &body);
     }
 }
 
@@ -857,6 +940,7 @@ fn spawn_sampler(app: AppHandle) {
                         // The Wi-Fi module itself, or the network trigger (which needs the name).
                         wifi: has("wifi") || !aw.wifi.is_empty(),
                         detail: ui,
+                        net_apps: cfg.net_apps,
                     };
                     // Drains whatever the system frameworks autorelease on this run-loop-less thread.
                     let snap = objc2::rc::autoreleasepool(|_| sampler.tick(&want));
@@ -1292,6 +1376,10 @@ struct Dash {
     awake_left: Option<u64>,
     /// Started by a trigger rather than by hand.
     awake_trigger: bool,
+    /// The trigger that keeps it running, in words.
+    awake_why: String,
+    /// AI coding agents running now, and which of them work.
+    agents: Vec<agents::AgentView>,
     /// (sessions, seconds awake in total) since Top Frame started.
     awake_stats: (u32, u64),
     timer: Option<(u64, u64)>,
@@ -1523,6 +1611,19 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
                 None => format!("up to date ({})", env!("CARGO_PKG_VERSION")),
             })
         }
+        "charge" => {
+            let r = match arg {
+                "" | "status" => blocking(|| charge::run(&["get"])).await?,
+                "full" => blocking(|| charge::run(&["full"])).await?,
+                "off" => blocking(|| charge::run(&["set", "100"])).await?,
+                p if p.parse::<u8>().is_ok_and(|p| (50..=100).contains(&p)) => {
+                    let p = p.to_string();
+                    blocking(move || charge::run(&["set", &p])).await?
+                }
+                _ => return Err("use: barwatch charge <80-100>|off|full|status".into()),
+            };
+            return to_json(r?);
+        }
         "status" => {}
         other => return Err(format!("unknown action `{other}`")),
     }
@@ -1545,10 +1646,11 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         "dash" => {
             debug("dash");
             let outages: Vec<history::Outage> = lock(&st.outages).log.iter().rev().take(5).cloned().collect();
-            let (awake_trigger, awake_stats) = {
+            let idle = agent_idle(&lock(&st.cfg).awake);
+            let (awake_trigger, awake_stats, awake_why, agents) = {
                 let rt = lock(&st.awake_rt);
                 let running = rt.started.filter(|_| rt.active).map_or(0, |t| t.elapsed().as_secs());
-                (rt.by_trigger, (rt.sessions, rt.total_secs + running))
+                (rt.by_trigger, (rt.sessions, rt.total_secs + running), rt.why.clone(), rt.agents.view(idle))
             };
             // One statement per lock: guards made inside the struct literal below would live to the
             // end of it, and `lid_view` locks `cfg` again (a self-deadlock that froze the dashboard).
@@ -1563,6 +1665,8 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 awake: awake_on(&st),
                 awake_left: awake_left(&st),
                 awake_trigger,
+                awake_why,
+                agents,
                 awake_stats,
                 timer: timer_left(&st),
                 outages,
@@ -1716,7 +1820,16 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         }
         "ui_take" => to_json(lock(&st.ui_req).take()),
         // Saved daily totals (today's running numbers are in the snapshot).
-        "usage_history" => to_json(history::Usage::load(&st.data_dir.join("usage.json")).days),
+        "usage_history" => {
+            let u = history::Usage::load(&st.data_dir.join("usage.json"));
+            to_json(json!({ "days": u.days, "app_days": u.app_days }))
+        }
+        "charge_get" => to_json(blocking(|| charge::run(&["get"])).await??),
+        "charge_set" => {
+            let p = args.get("limit").and_then(Value::as_u64).filter(|p| (50..=100).contains(p)).ok_or("limit: 50-100")?.to_string();
+            to_json(blocking(move || charge::run(&["set", &p])).await??)
+        }
+        "charge_full" => to_json(blocking(|| charge::run(&["full"])).await??),
         "lid_status" => to_json(lid_view(&st)),
         "lid_arm" => {
             let m = args.get("minutes").and_then(Value::as_u64).unwrap_or(0).min(10_080);

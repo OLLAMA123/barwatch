@@ -113,6 +113,10 @@ pub struct Snapshot {
     pub session_up: u64,
     pub today_down: u64,
     pub today_up: u64,
+    /// Today's top apps by traffic (name, down, up); only while the dashboard is open.
+    pub apps_today: Vec<(String, u64, u64)>,
+    /// All apps' traffic today, so the dashboard can show what no app was seen for.
+    pub apps_total: (u64, u64),
     pub ifaces: Vec<Iface>,
     pub wifi: Option<Wifi>,
     pub battery: Option<iokit::Battery>,
@@ -131,6 +135,8 @@ pub struct Want {
     pub wifi: bool,
     /// UI is open: also read per-core load, interfaces, Wi-Fi, sensors and Bluetooth.
     pub detail: bool,
+    /// Count traffic per app (`netapps`).
+    pub net_apps: bool,
 }
 
 pub struct Sampler {
@@ -161,6 +167,11 @@ pub struct Sampler {
     temps: Vec<Temp>,
     /// Sensor list, kept between ticks: enumerating it is far dearer than refreshing it.
     comps: Option<Components>,
+    #[cfg(target_os = "macos")]
+    net_apps: crate::netapps::Tracker,
+    net_apps_at: Option<Instant>,
+    /// Interface bytes since the last per-app reading.
+    net_apps_bytes: u64,
 }
 
 #[cfg(target_os = "macos")]
@@ -265,6 +276,10 @@ impl Sampler {
             batt: None,
             temps: vec![],
             comps: None,
+            #[cfg(target_os = "macos")]
+            net_apps: crate::netapps::Tracker::default(),
+            net_apps_at: None,
+            net_apps_bytes: 0,
         }
     }
 
@@ -296,6 +311,25 @@ impl Sampler {
         }
         self.session = (self.session.0 + down, self.session.1 + up);
         let new_day = self.usage.add(&history::local_date(history::unix_now()), down, up);
+        #[cfg(target_os = "macos")]
+        {
+            self.net_apps_bytes += down + up;
+            // Every 5 s while traffic flows, else once a minute: connection counters are
+            // cumulative, so a later reading still attributes the bytes, and an idle Mac spawns
+            // almost nothing.
+            let due = self.net_apps_at.is_none_or(|t| {
+                let s = t.elapsed().as_secs();
+                s >= 60 || s >= 5 && self.net_apps_bytes >= 256 << 10
+            });
+            if want.net_apps && due {
+                (self.net_apps_at, self.net_apps_bytes) = (Some(Instant::now()), 0);
+                let apps = self.net_apps.sample();
+                self.usage.add_apps(&apps);
+            } else if !want.net_apps && self.net_apps_at.take().is_some() {
+                // Off: the next start primes again instead of counting the gap.
+                self.net_apps = crate::netapps::Tracker::default();
+            }
+        }
         if new_day || self.usage_saved.elapsed().as_secs() >= 300 {
             let _ = self.usage.save(&self.usage_path);
             self.usage_saved = Instant::now();
@@ -384,6 +418,8 @@ impl Sampler {
             session_up: self.session.1,
             today_down: self.usage.down,
             today_up: self.usage.up,
+            apps_today: if want.detail { history::top_apps(&self.usage.apps, 8) } else { vec![] },
+            apps_total: self.usage.apps.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)),
             ..Snapshot::default()
         };
 
@@ -579,7 +615,7 @@ mod tests {
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true };
+        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false };
         s.tick(&want);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let snap = s.tick(&want);
