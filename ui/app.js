@@ -469,8 +469,8 @@
     const q = i === 0 ? quality(t) : null, qk = q ? q.join() : "";
     if (c.q.dataset.k !== qk) { c.q.dataset.k = qk; c.q.replaceChildren(...(q ? [chip(q[0], q[1])] : [])); }
     c.sp.set(t.hist);
-    const kv = [["Average", ms(t.avg)], ["Min / Max", `${ms(t.min)} / ${ms(t.max)}`], ["Jitter", ms(t.jitter)], ["Packet loss", t.loss.toFixed(1) + "%"]];
-    const kk = kv.map((x) => x[1]).join();
+    const kv = [["Average", ms(t.avg)], ["Min / Max", `${ms(t.min)} / ${ms(t.max)}`], ["Jitter", ms(t.jitter)], ["Packet loss", t.loss.toFixed(1) + "%"], t.via_tcp ? ["Measured by", "TCP 443 (ICMP blocked, e.g. by a VPN)"] : null];
+    const kk = kv.filter(Boolean).map((x) => x[1]).join();
     if (c.kv.dataset.k !== kk) { c.kv.dataset.k = kk; c.kv.replaceChildren(kvEl(kv)); }
     return c;
   }

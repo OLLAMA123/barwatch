@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- **Ping through VPNs that block ICMP** (ProtonVPN and others): after 3 unanswered echoes, an ICMP target is measured over TCP port 443 instead of showing 100% loss and an outage, and the Network tab says "Measured by TCP 443 (ICMP blocked)". ICMP is tried again every 30 probes and takes over as soon as it answers. A real outage (TCP fails too) still shows as one.
+
 ## 0.8.0
 
 - **AI agent keep-awake**: stays awake while Claude Code, OpenCode, Kilo Code, Codex, Gemini CLI, Aider or any command you list is working, and lets the Mac sleep once it is done, with a "finished" notification and optional display or Mac sleep. Working = terminal output or 2%+ CPU from the agent's process tree; done = quiet for 1-30 min. Optional lid-closed mode.
