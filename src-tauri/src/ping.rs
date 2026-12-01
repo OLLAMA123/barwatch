@@ -31,12 +31,14 @@ pub struct Target {
     pub window: VecDeque<Option<f32>>,
     /// Results of the extra probe bursts (`true` = answered) when loss is measured actively.
     pub burst: VecDeque<bool>,
+    /// ICMP is blocked (some VPNs, ProtonVPN) and the probes fell back to TCP port 443.
+    pub via_tcp: bool,
     cap: usize,
 }
 
 impl Target {
     fn new(host: String, cap: usize) -> Self {
-        Self { host, window: VecDeque::with_capacity(cap), burst: VecDeque::new(), cap }
+        Self { host, window: VecDeque::with_capacity(cap), burst: VecDeque::new(), via_tcp: false, cap }
     }
     fn push(&mut self, v: Option<f32>) {
         if self.window.len() == self.cap {
@@ -88,6 +90,8 @@ pub struct Summary {
     pub loss: f32,
     pub samples: usize,
     pub hist: Vec<Option<f32>>,
+    /// Measured over TCP port 443 because ICMP gets no answer.
+    pub via_tcp: bool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -134,7 +138,11 @@ pub fn summarize_with(host: &str, window: &VecDeque<Option<f32>>, burst: Option<
 impl Shared {
     pub fn view(&self) -> View {
         View {
-            targets: self.targets.iter().map(|t| summarize_with(&t.host, &t.window, self.loss_active.then_some(&t.burst))).collect(),
+            targets: self
+                .targets
+                .iter()
+                .map(|t| Summary { via_tcp: t.via_tcp, ..summarize_with(&t.host, &t.window, self.loss_active.then_some(&t.burst)) })
+                .collect(),
             dns: self.dns.clone(),
             captive: self.captive.clone(),
             public_ip: self.public_ip.clone(),
@@ -158,10 +166,26 @@ async fn make_pinger(host: &str, ident: u16) -> Option<surge_ping::Pinger> {
     Some(p)
 }
 
+/// Port an ICMP target falls back to when ICMP is blocked.
+const FALLBACK_PORT: u16 = 443;
+/// ICMP failures in a row before the TCP fallback is tried.
+const FALLBACK_AFTER: u32 = 3;
+/// While on the fallback, ICMP is tried again every this many probes.
+const ICMP_RETRY_EVERY: u32 = 30;
+
+/// Milliseconds to open a TCP connection, `None` when it does not open within 1.5 s.
+async fn tcp_rtt(host: &str, port: u16) -> Option<f32> {
+    let t0 = Instant::now();
+    let stream = timeout(Duration::from_millis(1500), TcpStream::connect((host, port))).await.ok()?.ok()?;
+    drop(stream);
+    Some(t0.elapsed().as_secs_f32() * 1000.0)
+}
+
 /// One reachability probe: an ICMP echo, or the time to open a TCP connection for
-/// `tcp:host:port` targets (for hosts that drop ICMP).
+/// `tcp:host:port` targets. An ICMP target whose echoes go unanswered while TCP port 443 opens
+/// (VPNs and networks that block ICMP) is measured over TCP instead of showing as offline.
 enum Prober {
-    Icmp { host: String, ident: u16, pinger: Option<surge_ping::Pinger>, seq: u16, fails: u32 },
+    Icmp { host: String, ident: u16, pinger: Option<surge_ping::Pinger>, seq: u16, fails: u32, tcp: bool, since: u32, port: u16 },
     Tcp { host: String, port: u16 },
     Http { url: String },
 }
@@ -192,19 +216,21 @@ impl Prober {
         }
         match spec.strip_prefix("tcp:").and_then(|r| r.rsplit_once(':')) {
             Some((h, p)) => Prober::Tcp { host: h.to_string(), port: p.parse().unwrap_or(443) },
-            None => Prober::Icmp { host: spec.to_string(), ident, pinger: None, seq: 0, fails: 0 },
+            None => {
+                Prober::Icmp { host: spec.to_string(), ident, pinger: None, seq: 0, fails: 0, tcp: false, since: 0, port: FALLBACK_PORT }
+            }
         }
+    }
+
+    /// The probes run over TCP because ICMP is blocked.
+    fn via_tcp(&self) -> bool {
+        matches!(self, Prober::Icmp { tcp: true, .. })
     }
 
     /// Round-trip time in milliseconds, `None` when nothing came back.
     async fn probe(&mut self) -> Option<f32> {
         match self {
-            Prober::Tcp { host, port } => {
-                let t0 = Instant::now();
-                let stream = timeout(Duration::from_millis(1500), TcpStream::connect((host.as_str(), *port))).await.ok()?.ok()?;
-                drop(stream);
-                Some(t0.elapsed().as_secs_f32() * 1000.0)
-            }
+            Prober::Tcp { host, port } => tcp_rtt(host, *port).await,
             Prober::Http { url } => {
                 // curl does TLS the way the system does; `-q` ignores any ~/.curlrc, `--proto`
                 // refuses anything but HTTP(S), and no shell is involved.
@@ -223,7 +249,16 @@ impl Prober {
                 .ok()?;
                 parse_http(&String::from_utf8_lossy(&out.stdout))
             }
-            Prober::Icmp { host, ident, pinger, seq, fails } => {
+            Prober::Icmp { host, ident, pinger, seq, fails, tcp, since, port } => {
+                // On the fallback, stay on TCP and only now and then see whether ICMP is back.
+                if *tcp {
+                    *since += 1;
+                    if *since % ICMP_RETRY_EVERY != 0 {
+                        if let Some(r) = tcp_rtt(host, *port).await {
+                            return Some(r);
+                        }
+                    }
+                }
                 if pinger.is_none() {
                     *pinger = make_pinger(host, *ident).await;
                 }
@@ -234,13 +269,28 @@ impl Prober {
                     }
                     None => None,
                 };
+                if rtt.is_some() {
+                    (*fails, *tcp) = (0, false);
+                    return rtt;
+                }
+                *fails += 1;
+                // ICMP silent: if TCP 443 answers, the host is up and only ICMP is blocked.
+                if *tcp || *fails >= FALLBACK_AFTER {
+                    let r = tcp_rtt(host, *port).await;
+                    if r.is_some() && !*tcp {
+                        (*tcp, *since) = (true, 0);
+                    }
+                    *tcp = r.is_some();
+                    if r.is_some() {
+                        return r;
+                    }
+                }
                 // Re-resolve after a run of failures: covers network changes and VPN switches.
-                *fails = if rtt.is_some() { 0 } else { *fails + 1 };
                 if *fails >= 5 {
                     *pinger = None;
                     *fails = 0;
                 }
-                rtt
+                None
             }
         }
     }
@@ -258,6 +308,7 @@ async fn ping_loop(shared: Arc<Mutex<Shared>>, idx: usize, spec: String, every: 
         let rtt = prober.probe().await;
         if let Some(t) = lock(&shared).targets.get_mut(idx) {
             t.push(rtt);
+            t.via_tcp = prober.via_tcp();
         }
         sleep(every.saturating_sub(t0.elapsed())).await;
     }
@@ -461,6 +512,27 @@ mod tests {
         assert_eq!(t.burst.len(), 3); // capped
         assert!((summarize_with("h", &t.window, Some(&t.burst)).loss - 66.666_67).abs() < 0.01);
         assert_eq!(summarize_with("h", &t.window, None).loss, 0.0);
+    }
+
+    #[tokio::test]
+    async fn icmp_target_falls_back_to_tcp_and_says_so() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                drop(s);
+            }
+        });
+        // A target already on the fallback keeps measuring over TCP.
+        let mut p =
+            Prober::Icmp { host: "127.0.0.1".into(), ident: 7, pinger: None, seq: 0, fails: FALLBACK_AFTER, tcp: true, since: 0, port };
+        assert!(p.probe().await.is_some(), "TCP answers while on the fallback");
+        assert!(p.via_tcp());
+        // Nothing listens: neither ICMP-less TCP nor the fallback answers, so it is down.
+        let mut q = Prober::Icmp { host: "127.0.0.1".into(), ident: 8, pinger: None, seq: 0, fails: 0, tcp: true, since: 0, port: 1 };
+        if q.probe().await.is_none() {
+            assert!(!q.via_tcp(), "a dead fallback is dropped");
+        }
     }
 
     #[test]
