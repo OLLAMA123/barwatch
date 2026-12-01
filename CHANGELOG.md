@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1 (not released yet)
+
+- **Dashboard never loaded its data (since 0.4.0)**: the request behind the dashboard locked the settings twice in one statement and froze, so the dashboard stayed on "Starting…" and each open tied up one of Top Frame's two background workers until ping and the other requests stopped too. Fixed; the dashboard now refreshes every second (about 0.4 s to first data).
+- **Wi-Fi fixed**: the Wi-Fi menu bar module only got data while the dashboard was open, so it showed a dash; it is now read whenever the module is in the menu bar. It also says when Wi-Fi is off or not connected (it used to show 4 bars for "not connected").
+- **Wi-Fi network name**: macOS only shares it with apps allowed to use Location Services, and the app never asked, so it could never appear (and the "on these Wi-Fi networks" keep-awake trigger never fired). The Wi-Fi card now has a **Show name** button that brings up the macOS prompt (or opens Location Services when it was refused), and adding a network trigger asks too. Top Frame never reads your location.
+- **New Wi-Fi card**: on/off switch, signal bars with a quality rating, network name, band (2.4/5/6 GHz), channel, link speed, signal-to-noise. Wi-Fi on/off moved here from Tools.
+- **Settings could silently drop changes**: after the first save in a section (Keep awake, Alerts, Hide icons, Lid action), later changes there were not saved. Fixed; Import and Reset now reload the page so it shows the new values.
+- **Keep awake**: stopping a trigger-started session by hand while on the power adapter restarted it a second later. A manual stop now holds until the trigger clears; only the low-battery stop ends when you plug in.
+- **Smoother, lighter dashboard**: the Network tab and the Wi-Fi, battery, disk, sensor, Bluetooth and clock cards are updated in place instead of rebuilt every second (no flicker, less work for WebKit); ticks no longer pile up when the menu bar app is slow to answer.
+- **Less CPU in the menu bar**: an item whose content did not change is no longer redrawn every tick.
+- **Status chips fixed**: "Good", "Pressure normal" and similar chips were drawn with the layout editor's style; the layout editor's app chips were white on white in dark mode.
+- **GUI**: Settings sidebar with coloured icons like System Settings.
+- **Multiple displays**: the dashboard opens on the display of the menu bar item you clicked.
+- **Install script**: updates the copy you already have (also in ~/Applications) and always quits the running app first; Top Frame re-points its login item at itself at every start, so a moved app still launches at login.
+
 ## 0.7.0
 
 - **Top Frame** is the new app name, with a monochrome keycap icon that follows light and dark appearance. Existing settings, CLI commands, and Shortcuts links carry over.

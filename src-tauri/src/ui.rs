@@ -209,7 +209,9 @@ fn dismiss(w: &tauri::WebviewWindow) {
 /// Puts the dashboard under its status item, kept on the monitor.
 fn place(w: &tauri::WebviewWindow, a: [f64; 4]) {
     let scale = w.scale_factor().unwrap_or(1.0);
-    let (mx, mw) = w.current_monitor().ok().flatten().map_or((0.0, f64::MAX / 4.0), |m| (m.position().x as f64, m.size().width as f64));
+    // The status item's monitor, not the window's: with two displays they differ.
+    let mon = w.monitor_from_point(a[0] + a[2] / 2.0, a[1]).ok().flatten().or_else(|| w.current_monitor().ok().flatten());
+    let (mx, mw) = mon.map_or((0.0, f64::MAX / 4.0), |m| (m.position().x as f64, m.size().width as f64));
     let x = popover_x(a[0], a[2], POP_W * scale, mx, mw, 8.0 * scale);
     let _ = w.set_position(PhysicalPosition::new(x, a[1] + a[3] + 4.0 * scale));
 }

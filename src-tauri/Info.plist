@@ -4,5 +4,9 @@
 <dict>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>macOS only shares the name of your Wi-Fi network with apps that may use Location Services. Top Frame shows the name and uses it for the keep-awake network trigger. It never reads or stores your location.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>macOS only shares the name of your Wi-Fi network with apps that may use Location Services. Top Frame shows the name and uses it for the keep-awake network trigger. It never reads or stores your location.</string>
 </dict>
 </plist>

@@ -87,7 +87,7 @@ npm install && npm run tauri build      # needs Rust (rustup) and Xcode command 
 - **Memory**: App / Wired / Compressed / Cached / Free exactly as Activity Monitor counts them, swap, pressure level, top processes.
 - **GPU**: utilization (and temperature where the Mac exposes a GPU sensor).
 - **Disks**: every volume with usage bars, read / write speed, SMART health, top disk-activity processes.
-- **Network**: download / upload speed with history, usage today and since launch, interface and addresses, optional public IP, **Wi-Fi** signal, noise, link speed and channel (network name needs Location Services), top network processes.
+- **Network**: download / upload speed with history, usage today and since launch, interface and addresses, optional public IP, **Wi-Fi** on/off switch, signal quality, noise, link speed, channel and band (the network name needs a one-time Location Services permission: click **Show name**), top network processes.
 - **Battery**: level, state, time left, power draw, charger wattage, maximum capacity, cycles, temperature, top energy users.
 - **Sensors**: grouped temperatures (CPU cores, SSD, battery, power management) with a "show all" list. **Bluetooth** peripheral batteries. **Clocks** for any time zones.
 - **Menu bar widgets** per module: bar graph, line graph, gauge, ring or text only. Choose modules, order and labels. One item per module or a single combined item.
@@ -226,7 +226,7 @@ Changing DNS or flushing the cache goes through macOS's own administrator dialog
 - **Hiding uses a private macOS 27 API** (`MenuBarClientCore` assessment mode, the same mechanism Dimble relies on). The call is accepted on macOS 27.2.1 and the Hidden / Revealed / All switching works, but the author could not look at the screen while developing (no screen-recording or accessibility access), so the visual result, including whether Top Frame's own items stay visible while others are hidden, is **unverified**. Hotkeys, `barwatch reveal` and `barwatch://reveal-all` always work even if the icons are gone. Apple may change the API in any point release, and it cannot be offered on older systems (the old "push icons off screen" trick no longer works on macOS 27). Hiding can only work per app, as in Dimble. Run from a bundled `.app`: an unbundled dev binary has no bundle id and hides its own items too.
 - Some Control Center extras (AirDrop, Focus, a running timer) are removed by macOS itself while hiding is active and return when it ends.
 - Notifications are delivered with `osascript`, so macOS attributes them to *Script Editor*.
-- Wi-Fi network names need Location Services. Fans, voltage and CPU frequency are not available without privileged access.
+- Wi-Fi network names need a one-time Location Services permission (macOS rule); Top Frame never reads your location. Fans, voltage and CPU frequency are not available without privileged access.
 - Apple Silicon first. Release builds are universal but only tested on arm64. Not notarized yet.
 - Menu bar space is finite: macOS silently drops items that do not fit. Show fewer modules or use the Hide feature.
 
