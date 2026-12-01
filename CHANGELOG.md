@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- **AI agent keep-awake**: stays awake while Claude Code, OpenCode, Kilo Code, Codex, Gemini CLI, Aider or any command you list is working, and lets the Mac sleep once it is done, with a "finished" notification and optional display or Mac sleep. Working = terminal output or 2%+ CPU from the agent's process tree; done = quiet for 1-30 min. Optional lid-closed mode.
+- **More keep-awake triggers**: external display connected, network faster than a threshold (downloads). The dashboard names the trigger that keeps the Mac awake. Download and agent sessions let the screen sleep.
+- **Charge limit (AlDente)**: 80-95% through macOS's own charge limit, enforced while asleep or when Top Frame is closed; "charge to 100% once"; `barwatch charge`.
+- **Data usage per app**: today / 7 / 30 days in the Network tab, attributed to apps (helpers to their app), loopback ignored.
+- **Speed test**: sequential download/upload, latency under load per direction, bufferbloat grade, Wi-Fi vs. line diagnosis, data used.
+- **Performance**: the Top network button used `nettop -L 2 -s 1`, about 1.4 s of CPU per press; now two snapshots, about 20 ms. The app trigger ran one `pgrep` per app name every 10 s; now one in-process scan.
+
 ## 0.7.1 (not released yet)
 
 - **Dashboard never loaded its data (since 0.4.0)**: the request behind the dashboard locked the settings twice in one statement and froze, so the dashboard stayed on "Starting…" and each open tied up one of Top Frame's two background workers until ping and the other requests stopped too. Fixed; the dashboard now refreshes every second (about 0.4 s to first data).

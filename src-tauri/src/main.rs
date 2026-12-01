@@ -6,9 +6,12 @@
 // process.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod agents;
 mod alerts;
 mod app;
 mod bar;
+mod charge;
 mod dns;
 #[cfg(target_os = "macos")]
 mod dock;
@@ -22,6 +25,8 @@ mod lid;
 #[cfg(target_os = "macos")]
 mod mach;
 mod mouse;
+#[cfg(target_os = "macos")]
+mod netapps;
 mod ping;
 mod rpc;
 mod settings;
@@ -51,6 +56,9 @@ Usage: barwatch [COMMAND]
   timer <minutes>     start a timer; `timer stop` cancels it
   lid [on|off|min]    arm the lid action (power off on lid close), for <min> minutes,
                       or: lid skip | lid cancel | lid status
+  charge [80-100|off|full]
+                      battery charge limit (macOS 26.4+): stop charging at that level,
+                      switch it off, or charge to 100% once; no argument shows it
   update              install the latest release now (also automatic)
   status              print the current state as JSON
   quit                quit the menu bar app
@@ -58,7 +66,7 @@ Usage: barwatch [COMMAND]
 Also: barwatch://toggle, barwatch://reveal-all, barwatch://timer?minutes=25 ...
 ";
 
-const COMMANDS: [&str; 19] = [
+const COMMANDS: [&str; 20] = [
     "toggle",
     "hide",
     "reveal",
@@ -73,6 +81,7 @@ const COMMANDS: [&str; 19] = [
     "awake",
     "timer",
     "lid",
+    "charge",
     "update",
     "status",
     "quit",
@@ -88,6 +97,7 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
             let arg = match (action, arg) {
                 ("awake", None) => "toggle",
                 ("lid", None) => "status",
+                ("charge", None) => "status",
                 (_, a) => a.unwrap_or(""),
             };
             match rpc::call_blocking("cli", serde_json::json!({ "action": action, "arg": arg })) {
@@ -113,6 +123,8 @@ fn main() {
             let keep = args.iter().position(|a| a == "--keep").and_then(|j| args.get(j + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
             ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material, keep);
         }
+        #[cfg(target_os = "macos")]
+        Some("--charge") => std::process::exit(charge::child_main(&args[2..])),
         Some("--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("barwatch {}", env!("CARGO_PKG_VERSION")),
         Some(cmd) if COMMANDS.contains(&cmd) => std::process::exit(cli(cmd, args.get(2).map(String::as_str))),

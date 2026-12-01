@@ -6,7 +6,6 @@ use crate::settings::normalize_host;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     io::Read,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -25,7 +24,7 @@ pub fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Option<String> {
         let _ = out.read_to_string(&mut s);
         s
     });
-    let t0 = Instant::now();
+    let (t0, mut nap) = (Instant::now(), 2);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -34,7 +33,11 @@ pub fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Option<String> {
                 let _ = child.wait();
                 break;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            // Quick tools (a 10 ms `nettop` snapshot) return at once; slow ones are polled less.
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(nap));
+                nap = (nap * 2).min(50);
+            }
             Err(_) => return None,
         }
     }
@@ -80,25 +83,114 @@ pub fn traceroute(host: &str) -> Result<Vec<Hop>, String> {
 pub struct Speed {
     pub down_mbps: f64,
     pub up_mbps: f64,
-    /// Apple's "responsiveness" score, round trips per minute (higher is better).
-    pub rpm: Option<u32>,
+    /// Round trip on an idle line.
     pub rtt_ms: Option<f64>,
+    /// Round trip while downloading / uploading at full speed (60000 / Apple's RPM).
+    pub down_lat_ms: Option<f64>,
+    pub up_lat_ms: Option<f64>,
+    /// Apple's responsiveness, round trips per minute, worst direction (higher is better).
+    pub rpm: Option<u32>,
+    /// Bufferbloat grade from the worst latency increase under load: A+, A, B, C, D or F.
+    pub grade: Option<String>,
+    pub iface: Option<String>,
+    /// `wifi`, `wired` or `cellular`.
+    pub kind: Option<String>,
+    /// Data the test used, in MB.
+    pub data_mb: f64,
+    pub server: Option<String>,
+    /// Wi-Fi link speed (Mbit/s), signal (dBm) and band (GHz) during the test.
+    pub wifi_link: Option<f64>,
+    pub wifi_rssi: Option<i32>,
+    pub wifi_band: Option<u8>,
+    /// What limits the result, in plain words.
+    pub verdict: String,
 }
 
+/// Waveform's bufferbloat scale: how much latency grows when the line is busy.
+pub fn bloat_grade(extra_ms: f64) -> &'static str {
+    match extra_ms {
+        x if x < 5.0 => "A+",
+        x if x < 30.0 => "A",
+        x if x < 60.0 => "B",
+        x if x < 200.0 => "C",
+        x if x < 400.0 => "D",
+        _ => "F",
+    }
+}
+
+/// Parses `networkQuality -s -c` (sequential: download and upload measured one after the
+/// other, so each gets the whole line). Older parallel output (`responsiveness`) works too.
 pub fn parse_speed(json: &str) -> Option<Speed> {
     let v: Value = serde_json::from_str(json).ok()?;
     let num = |k: &str| v.get(k).and_then(Value::as_f64);
+    let lat = |k: &str| num(k).filter(|r| *r > 0.0).map(|r| 60_000.0 / r);
+    let (down_lat_ms, up_lat_ms) = (lat("dl_responsiveness").or_else(|| lat("responsiveness")), lat("ul_responsiveness"));
+    let rtt_ms = num("base_rtt");
+    let worst = down_lat_ms.into_iter().chain(up_lat_ms).fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+    let kind = v.pointer("/other/interface-type").and_then(Value::as_object).and_then(|o| o.keys().next().cloned());
     Some(Speed {
         down_mbps: num("dl_throughput")? / 1e6,
         up_mbps: num("ul_throughput").unwrap_or(0.0) / 1e6,
-        rpm: num("responsiveness").map(|r| r as u32),
-        rtt_ms: num("base_rtt"),
+        rtt_ms,
+        down_lat_ms,
+        up_lat_ms,
+        rpm: worst.map(|w| (60_000.0 / w).round() as u32),
+        grade: worst.map(|w| bloat_grade(w - rtt_ms.unwrap_or(0.0)).to_string()),
+        iface: v.get("interface_name").and_then(Value::as_str).map(str::to_string),
+        kind,
+        data_mb: (num("dl_bytes_transferred").unwrap_or(0.0) + num("ul_bytes_transferred").unwrap_or(0.0)) / 1e6,
+        server: v.get("test_endpoint").and_then(Value::as_str).map(str::to_string),
+        ..Speed::default()
     })
 }
 
+/// Explains the result: is Wi-Fi or the internet line the limit, and does latency explode
+/// when the line is busy (bufferbloat, what makes calls stutter during an upload).
+pub fn verdict(s: &Speed) -> String {
+    let mut out = vec![];
+    match (s.kind.as_deref(), s.wifi_link) {
+        (Some("wifi"), Some(link)) if link > 0.0 => {
+            if s.wifi_rssi.is_some_and(|r| r < -70) {
+                out.push(format!("Weak Wi-Fi signal ({} dBm) holds this back: move closer to the router.", s.wifi_rssi.unwrap_or(0)));
+            } else if s.down_mbps >= link * 0.55 {
+                let hint = if s.wifi_band == Some(2) { "switch to 5 or 6 GHz" } else { "move closer or use a cable" };
+                out.push(format!("Wi-Fi is the limit (link {link:.0} Mbit/s): {hint} for more."));
+            } else {
+                out.push(format!("Wi-Fi is not the limit (link {link:.0} Mbit/s): this is what your internet line delivers."));
+            }
+        }
+        (Some("wired"), _) => out.push("Wired connection: this is what your internet line delivers.".into()),
+        _ => {}
+    }
+    if let (Some(g), Some(rtt)) = (s.grade.as_deref(), s.rtt_ms) {
+        if matches!(g, "C" | "D" | "F") {
+            let (dir, ms) = match (s.down_lat_ms, s.up_lat_ms) {
+                (Some(d), Some(u)) if u > d => ("uploading", u),
+                (Some(d), _) => ("downloading", d),
+                (None, Some(u)) => ("uploading", u),
+                _ => ("busy", rtt),
+            };
+            out.push(format!(
+                "Latency jumps from {rtt:.0} to {ms:.0} ms while {dir} (bufferbloat, grade {g}): calls and games lag when the line is busy. Turn on SQM or Smart Queue in the router."
+            ));
+        } else {
+            out.push(format!("Latency stays low under load (grade {g})."));
+        }
+    }
+    out.join(" ")
+}
+
 pub fn speed_test() -> Result<Speed, String> {
-    let out = run_timeout("/usr/bin/networkQuality", &["-c"], 120).ok_or("networkQuality is not available (needs macOS 12+)")?;
-    parse_speed(&out).ok_or_else(|| "the speed test did not finish".to_string())
+    let out = run_timeout("/usr/bin/networkQuality", &["-s", "-c"], 120).ok_or("networkQuality is not available (needs macOS 12+)")?;
+    let mut s = parse_speed(&out).ok_or_else(|| "the speed test did not finish".to_string())?;
+    #[cfg(target_os = "macos")]
+    if s.kind.as_deref() == Some("wifi") {
+        if let Some(w) = objc2::rc::autoreleasepool(|_| crate::wifi::read()).filter(|w| w.connected()) {
+            (s.wifi_link, s.wifi_rssi, s.wifi_band) = (Some(w.tx_rate), Some(w.rssi), Some(w.band));
+        }
+    }
+    s.verdict = verdict(&s);
+    Ok(s)
 }
 
 // ---------------------------------------------------------------- per-process network and energy
@@ -111,47 +203,10 @@ pub struct NetProc {
     pub bps: f64,
 }
 
-fn parse_nettop_block(block: &[&str]) -> HashMap<String, (u64, u64)> {
-    block
-        .iter()
-        .filter_map(|l| {
-            let mut f = l.split(',');
-            let name = f.next()?.to_string();
-            let (i, o) = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-            Some((name, (i, o)))
-        })
-        .collect()
-}
-
-/// `nettop -x -L 2 -s 1` prints two cumulative samples, each starting with a header line.
-pub fn parse_nettop(text: &str, secs: f64) -> Vec<NetProc> {
-    let lines: Vec<&str> = text.lines().collect();
-    let heads: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.starts_with(",bytes_in")).map(|(i, _)| i).collect();
-    if heads.len() < 2 {
-        return vec![];
-    }
-    let (a, b) = (heads[heads.len() - 2], heads[heads.len() - 1]);
-    let prev = parse_nettop_block(&lines[a + 1..b]);
-    let cur = parse_nettop_block(&lines[b + 1..]);
-    let mut out: Vec<NetProc> = cur
-        .iter()
-        .filter_map(|(k, (i, o))| {
-            let (pi, po) = prev.get(k).copied().unwrap_or((*i, *o));
-            let bytes = i.saturating_sub(pi) + o.saturating_sub(po);
-            let (name, pid) = k.rsplit_once('.')?;
-            let pid: u32 = pid.parse().ok()?;
-            (bytes > 0).then(|| NetProc { name: name.to_string(), pid, bps: bytes as f64 / secs.max(0.1) })
-        })
-        .collect();
-    out.sort_by(|a, b| b.bps.total_cmp(&a.bps));
-    out.truncate(6);
-    out
-}
-
+/// Two cheap `nettop` snapshots a second apart (about 20 ms of CPU; the old two-sample
+/// `nettop -L 2 -s 1` burned about 1.4 s).
 pub fn top_net() -> Vec<NetProc> {
-    run_timeout("/usr/bin/nettop", &["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in,bytes_out"], 8)
-        .map(|t| parse_nettop(&t, 1.0))
-        .unwrap_or_default()
+    crate::netapps::Tracker::rates(1.0)
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -604,17 +659,6 @@ pub fn power_now(action: &str) -> Result<&'static str, String> {
     Ok(arg)
 }
 
-/// Whether a process with this exact name (any case) is running.
-pub fn process_running(name: &str) -> bool {
-    Command::new("/usr/bin/pgrep")
-        .args(["-ix", "--", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,12 +786,23 @@ mod tests {
     }
 
     #[test]
-    fn nettop_deltas() {
-        let t = ",bytes_in,bytes_out,\nCurl.10,100,50,\nSafari.20,1000,0,\n,bytes_in,bytes_out,\nCurl.10,1100,550,\nSafari.20,1000,0,\nNew.30,5,5,\n";
-        let p = parse_nettop(t, 1.0);
-        assert_eq!(p[0], NetProc { name: "Curl".into(), pid: 10, bps: 1500.0 });
-        assert_eq!(p.len(), 1); // Safari moved nothing; New has no earlier sample to compare with
-        assert!(parse_nettop("garbage", 1.0).is_empty());
+    fn sequential_speed_test_explains_wifi_and_bufferbloat() {
+        // Real `networkQuality -s -c` numbers (trimmed): 582/45 Mbit/s, upload RPM 91.
+        let j = r#"{"base_rtt":39.26,"dl_responsiveness":424.95,"dl_throughput":582249280,"ul_responsiveness":91.41,
+            "ul_throughput":45076880,"dl_bytes_transferred":1166526790,"ul_bytes_transferred":78577665,
+            "interface_name":"en0","test_endpoint":"x.aaplimg.com","other":{"interface-type":{"wifi":692}}}"#;
+        let mut s = parse_speed(j).unwrap();
+        assert_eq!((s.down_mbps.round(), s.up_mbps.round(), s.kind.as_deref()), (582.0, 45.0, Some("wifi")));
+        assert_eq!((s.up_lat_ms.unwrap().round(), s.grade.as_deref(), s.rpm), (656.0, Some("F"), Some(91)));
+        assert_eq!(s.data_mb.round(), 1245.0);
+        (s.wifi_link, s.wifi_rssi, s.wifi_band) = (Some(1441.0), Some(-50), Some(5));
+        let v = verdict(&s);
+        assert!(v.contains("Wi-Fi is not the limit") && v.contains("while uploading") && v.contains("grade F"), "{v}");
+        (s.wifi_link, s.wifi_band) = (Some(866.0), Some(2));
+        assert!(verdict(&s).contains("5 or 6 GHz"));
+        s.wifi_rssi = Some(-78);
+        assert!(verdict(&s).starts_with("Weak Wi-Fi"));
+        assert_eq!((bloat_grade(3.0), bloat_grade(45.0), bloat_grade(500.0)), ("A+", "B", "F"));
     }
 
     #[test]

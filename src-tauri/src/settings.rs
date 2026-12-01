@@ -52,7 +52,29 @@ pub struct AwakeSettings {
     pub timer: bool,
     /// End the session when the CPU reaches this temperature in °C; 0 = never.
     pub max_temp_c: u32,
+    /// Trigger: while the network moves at least this many KB/s (a download or upload), held
+    /// for a minute after it drops; 0 = off.
+    pub net_kbps: u32,
+    /// Trigger: while an external display is connected.
+    pub external_display: bool,
+    /// Trigger: while an AI coding agent in `agent_names` is working (Claude Code, OpenCode,
+    /// Kilo Code, Codex...). The session ends once every agent has been idle for `agent_idle_min`.
+    pub agents: bool,
+    /// Process names of the agents, matched exactly (case matters, so the Claude desktop app is
+    /// not the `claude` command line).
+    pub agent_names: Vec<String>,
+    /// Minutes an agent must stay quiet before it counts as done (1-30).
+    pub agent_idle_min: u32,
+    /// One of `END_ACTIONS`: what happens when the last agent finishes and nothing else keeps
+    /// the Mac awake.
+    pub agent_end_action: String,
+    /// Keep working with the lid closed while an agent works (uses the power helper).
+    pub agent_lid: bool,
 }
+
+/// Agents recognised out of the box: the command each one runs as.
+pub const AGENT_NAMES: [&str; 13] =
+    ["claude", "claude-code", "opencode", "kilo", "kilocode", "codex", "gemini", "aider", "cursor-agent", "goose", "amp", "crush", "qwen"];
 
 impl Default for AwakeSettings {
     fn default() -> Self {
@@ -71,6 +93,13 @@ impl Default for AwakeSettings {
             end_action: "none".into(),
             timer: false,
             max_temp_c: 0,
+            net_kbps: 0,
+            external_display: false,
+            agents: false,
+            agent_names: AGENT_NAMES.iter().map(|s| s.to_string()).collect(),
+            agent_idle_min: 2,
+            agent_end_action: "none".into(),
+            agent_lid: false,
         }
     }
 }
@@ -85,13 +114,18 @@ impl AwakeSettings {
             self.end_action = "none".into();
         }
         self.max_temp_c = if self.max_temp_c == 0 { 0 } else { self.max_temp_c.clamp(50, 110) };
-        for list in [&mut self.apps, &mut self.wifi] {
+        self.net_kbps = self.net_kbps.min(1_000_000);
+        self.agent_idle_min = self.agent_idle_min.clamp(1, 30);
+        if !END_ACTIONS.contains(&self.agent_end_action.as_str()) {
+            self.agent_end_action = "none".into();
+        }
+        for list in [&mut self.apps, &mut self.wifi, &mut self.agent_names] {
             for s in list.iter_mut() {
                 *s = s.trim().chars().take(60).collect();
             }
             list.retain(|s| !s.is_empty());
             dedupe(list);
-            list.truncate(10);
+            list.truncate(20);
         }
     }
 }
@@ -282,6 +316,8 @@ pub struct Settings {
     /// Install new releases automatically: checked every 6 hours, installed while Barwatch is
     /// idle (no keep-awake session, timer, lid countdown or open window), then restarted.
     pub update_check: bool,
+    /// Count each app's network traffic per day (a cheap `nettop` reading every 5 s while traffic flows, else once a minute).
+    pub net_apps: bool,
     pub awake: AwakeSettings,
     pub lid: LidSettings,
     /// Extra IANA time zones shown in the dashboard, e.g. `Europe/Berlin`.
@@ -316,6 +352,7 @@ impl Default for Settings {
             material: "solid".into(),
             ui_keep_s: 5,
             update_check: true,
+            net_apps: true,
             awake: AwakeSettings::default(),
             lid: LidSettings::default(),
             clocks: vec![],

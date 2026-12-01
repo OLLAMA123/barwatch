@@ -3,7 +3,7 @@
 
 use crate::ping;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 pub const MAX_OUTAGES: usize = 50;
 
@@ -34,6 +34,9 @@ fn write_json<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
 
 // ---------------------------------------------------------------- usage
 
+/// An app's traffic: (name, down, up).
+pub type AppBytes = (String, u64, u64);
+
 /// Network bytes since local midnight, plus the totals of up to 30 earlier days.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -43,10 +46,24 @@ pub struct Usage {
     pub up: u64,
     /// Earlier days, oldest first: (date, down, up).
     pub days: Vec<(String, u64, u64)>,
+    /// Today's traffic per app: name -> (down, up).
+    pub apps: BTreeMap<String, (u64, u64)>,
+    /// Earlier days' top apps, oldest first: (date, [(app, down, up)]).
+    pub app_days: Vec<(String, Vec<AppBytes>)>,
 }
 
 /// Days of history kept.
 pub const USAGE_DAYS: usize = 30;
+/// Apps kept per earlier day.
+pub const APPS_PER_DAY: usize = 20;
+
+/// Apps by traffic, largest first.
+pub fn top_apps(apps: &BTreeMap<String, (u64, u64)>, n: usize) -> Vec<(String, u64, u64)> {
+    let mut v: Vec<(String, u64, u64)> = apps.iter().map(|(k, (d, u))| (k.clone(), *d, *u)).collect();
+    v.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
 
 impl Usage {
     pub fn load(path: &Path) -> Self {
@@ -60,6 +77,12 @@ impl Usage {
     pub fn add(&mut self, today: &str, down: u64, up: u64) -> bool {
         let new_day = self.date != today;
         if new_day {
+            let apps = std::mem::take(&mut self.apps);
+            if !self.date.is_empty() && !apps.is_empty() {
+                self.app_days.push((self.date.clone(), top_apps(&apps, APPS_PER_DAY)));
+                let extra = self.app_days.len().saturating_sub(USAGE_DAYS);
+                self.app_days.drain(..extra);
+            }
             if !self.date.is_empty() && self.down + self.up > 0 {
                 self.days.push((std::mem::take(&mut self.date), self.down, self.up));
                 let extra = self.days.len().saturating_sub(USAGE_DAYS);
@@ -71,6 +94,18 @@ impl Usage {
         self.down += down;
         self.up += up;
         new_day
+    }
+
+    /// Adds per-app traffic to today (call after `add`, which handles the day change).
+    pub fn add_apps(&mut self, apps: &[(String, u64, u64)]) {
+        for (name, d, u) in apps {
+            let e = self.apps.entry(name.clone()).or_default();
+            (e.0, e.1) = (e.0 + d, e.1 + u);
+        }
+        // A long day of short-lived tools could grow this without end.
+        if self.apps.len() > 200 {
+            self.apps = top_apps(&self.apps, 100).into_iter().map(|(k, d, u)| (k, (d, u))).collect();
+        }
     }
 }
 
@@ -165,6 +200,21 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn app_usage_rolls_over_with_the_day() {
+        let mut u = Usage::default();
+        u.add("2026-03-01", 10, 1);
+        u.add_apps(&[("Safari".into(), 5, 1), ("curl".into(), 1, 0)]);
+        u.add_apps(&[("Safari".into(), 5, 0)]);
+        assert_eq!(top_apps(&u.apps, 1), vec![("Safari".to_string(), 10, 1)]);
+        assert!(u.add("2026-03-02", 1, 1));
+        assert!(u.apps.is_empty());
+        assert_eq!(u.app_days, vec![("2026-03-01".to_string(), vec![("Safari".to_string(), 10, 1), ("curl".to_string(), 1, 0)])]);
+        // Files written before per-app counts existed still load.
+        let old: Usage = serde_json::from_str(r#"{"date":"2026-01-01","down":1,"up":2,"days":[]}"#).unwrap();
+        assert!(old.apps.is_empty() && old.app_days.is_empty());
     }
 
     #[test]

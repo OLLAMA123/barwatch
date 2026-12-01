@@ -412,15 +412,31 @@
     p.firstChild.style.display = "contents"; p.firstChild.id = "net-live";
     // Data usage: today live, earlier days from the saved daily totals.
     const du = card("Data usage", "activity", "--net-a", "--net-b", "");
-    tools.usage = { cv: du.cv, bars: el("div", "ubars"), kv: el("div"), key: "" };
-    du.append(tools.usage.bars, tools.usage.kv); p.append(du);
+    tools.usage = { cv: du.cv, bars: el("div", "ubars"), kv: el("div"), key: "", apps: el("div", "list"), akey: "" };
+    const range = el("select"); [["1", "Today"], ["7", "7 days"], ["30", "30 days"]].forEach(([v, l]) => { const o = el("option", "", l); o.value = v; range.append(o); });
+    range.value = pref("usage-range", "1"); range.addEventListener("change", () => { setPref("usage-range", range.value); tools.usage.akey = ""; if (lastDash) drawUsage(lastDash.snap); });
+    const head = el("div", "pill"); range.style.flex = "none"; range.style.width = "auto"; head.append(el("div", "sub grow", "Apps"), range); tools.usage.range = range;
+    du.append(tools.usage.bars, tools.usage.kv, head, tools.usage.apps); p.append(du);
     $("#dns-go").addEventListener("click", () => applyDns("dns_set", { preset: $("#dns-sel").value }));
     $("#dns-go2").addEventListener("click", () => applyDns("dns_set_custom", { servers: $("#dns-custom").value }));
   }
-  let usageDays = [], usageAt = 0;
+  let usageDays = [], appDays = [], usageAt = 0;
+  /** Top apps for the chosen range, plus what no app was seen for (short connections). */
+  function drawApps(s) {
+    const u = tools.usage, n = Number(u.range.value), tot = new Map();
+    const add = (list) => (list || []).forEach(([a, dn, up]) => { const t = tot.get(a) || [0, 0]; tot.set(a, [t[0] + dn, t[1] + up]); });
+    if (n > 1) appDays.slice(-(n - 1)).forEach(([, list]) => add(list));
+    add(s.apps_today);
+    const rows = [...tot].sort((a, b) => b[1][0] + b[1][1] - a[1][0] - a[1][1]).slice(0, 8).map(([a, [dn, up]]) => [a, `↓ ${size(dn)} ↑ ${size(up)}`]);
+    const [ad, au] = s.apps_total || [0, 0], other = s.today_down + s.today_up - ad - au;
+    if (n === 1 && rows.length && other > (s.today_down + s.today_up) * 0.02) rows.push(["Other (short connections)", size(other)]);
+    const key = n + JSON.stringify(rows); if (u.akey === key) return; u.akey = key;
+    u.apps.replaceChildren(...(rows.length ? rows.map(([a, b]) => liRow(a, b)) : [liRow(lastDash && lastDash.snap && (s.apps_total || [0, 0])[0] === 0 ? "Counting… (Settings › Ping & DNS turns it on or off)" : "No traffic yet", "")]));
+  }
   function drawUsage(s) {
     const u = tools.usage; if (!u) return;
-    if (Date.now() - usageAt > 60000) { usageAt = Date.now(); call("usage_history").then((h) => { if (ok(h)) { usageDays = h; u.key = ""; } }); }
+    if (Date.now() - usageAt > 60000) { usageAt = Date.now(); call("usage_history").then((h) => { if (ok(h)) { usageDays = Array.isArray(h) ? h : h.days || []; appDays = h.app_days || []; u.key = ""; u.akey = ""; } }); }
+    drawApps(s);
     const days = [...usageDays, ["today", s.today_down, s.today_up]];
     const week = days.slice(-7), sum = (list) => list.reduce((a, [, dn, up]) => a + dn + up, 0);
     const key = week.map((x) => x[1] + x[2]).join();
@@ -555,23 +571,47 @@
   // ---- Tools tab (built once)
   function buildTools() {
     const p = $("#p-tools");
-    const speed = card("Speed test", "gauge", "--net-a", "--cpu-b"), sOut = el("div", "msg", "Uses Apple's networkQuality. Takes about 20 seconds and some data."), sRow = el("div", "pill");
+    const speed = card("Speed test", "gauge", "--net-a", "--cpu-b"), sRow = el("div", "pill"), sRes = el("div");
+    const sOut = el("div", "msg", "Measures download, then upload, with Apple's networkQuality and tells you what limits you: Wi-Fi, the line, or bufferbloat. About 30 s; fast lines use 1 GB or more.");
+    const lat = (v) => (v == null ? "—" : ms(v));
+    const showSpeed = (r) => {
+      const g = r.grade;
+      sRes.replaceChildren(...(g ? [chip("Bufferbloat " + g, /^[CDF]/.test(g) ? "bad" : g === "B" ? "warn" : "")] : []), kvEl([
+        ["Download", `${r.down_mbps.toFixed(0)} Mbit/s`], ["Upload", `${r.up_mbps.toFixed(0)} Mbit/s`],
+        ["Latency idle", lat(r.rtt_ms)], ["While downloading", lat(r.down_lat_ms)], ["While uploading", lat(r.up_lat_ms)],
+        r.wifi_link ? ["Wi-Fi link", `${r.wifi_link.toFixed(0)} Mbit/s · ${r.wifi_rssi} dBm · ${r.wifi_band} GHz`] : null,
+        ["Connection", `${r.kind || "unknown"}${r.iface ? " (" + r.iface + ")" : ""} · ${(r.data_mb || 0).toFixed(0)} MB used`]]));
+    };
     sRow.append(btn("Run speed test", async (b) => {
-      b.disabled = true; sOut.className = "msg"; sOut.textContent = "Measuring…";
-      const r = await call("speed_test"); b.disabled = false;
-      if (ok(r)) { saveSpeed(r); drawSpeed(); }
-      if (ok(r)) sOut.textContent = `↓ ${r.down_mbps.toFixed(0)} Mbit/s · ↑ ${r.up_mbps.toFixed(0)} Mbit/s${r.rpm ? " · " + r.rpm + " RPM" : ""}${r.rtt_ms ? " · " + r.rtt_ms.toFixed(0) + " ms idle latency" : ""}`;
+      b.disabled = true; sOut.className = "msg"; sRes.replaceChildren(); const t0 = Date.now();
+      const tk = setInterval(() => (sOut.textContent = `Measuring ${Date.now() - t0 < 14000 ? "download" : "upload"}… ${Math.round((Date.now() - t0) / 1000)} s`), 500);
+      const r = await call("speed_test"); clearInterval(tk); b.disabled = false;
+      if (ok(r)) { sOut.textContent = r.verdict || ""; showSpeed(r); saveSpeed(r); drawSpeed(); }
       else { sOut.className = "msg err"; sOut.textContent = errText(r); }
     }, "primary", "play"));
     const speedHist = el("div", "list");
     const histGet = () => { try { return JSON.parse(localStorage.getItem("bw-speed") || "[]"); } catch (_) { return []; } };
-    const saveSpeed = (r) => { try { localStorage.setItem("bw-speed", JSON.stringify([{ t: Date.now(), d: r.down_mbps, u: r.up_mbps }, ...histGet()].slice(0, 8))); } catch (_) { /* private mode */ } };
+    const saveSpeed = (r) => { try { localStorage.setItem("bw-speed", JSON.stringify([{ t: Date.now(), d: r.down_mbps, u: r.up_mbps, g: r.grade }, ...histGet()].slice(0, 8))); } catch (_) { /* private mode */ } };
     const drawSpeed = () => {
       const h = histGet().slice(0, 5);
-      speedHist.replaceChildren(...(h.length ? [el("div", "sub", "Recent results")] : []), ...h.map((x) => liRow(new Date(x.t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }), `↓ ${x.d.toFixed(0)} · ↑ ${x.u.toFixed(0)} Mbit/s`)));
+      speedHist.replaceChildren(...(h.length ? [el("div", "sub", "Recent results")] : []), ...h.map((x) => liRow(new Date(x.t).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }), `↓ ${x.d.toFixed(0)} · ↑ ${x.u.toFixed(0)} Mbit/s${x.g ? " · " + x.g : ""}`)));
     };
     drawSpeed();
-    speed.append(sRow, sOut, speedHist);
+    speed.append(sRow, sOut, sRes, speedHist);
+
+    // Charge limit (AlDente): macOS's own limit, so it holds while the Mac sleeps or Top Frame is closed.
+    const chg = card("Charge limit", "batt", "--batt-a", "--batt-b", ""), cRow = el("div", "pill"), cMsg = el("div", "msg");
+    const chgNote = "Stops charging at the level you pick. macOS holds it even while the Mac sleeps or Top Frame is closed. 80% suits a Mac that stays plugged in.";
+    const drawCharge = (r) => {
+      cMsg.className = "msg";
+      if (!ok(r)) { cMsg.className = "msg err"; cMsg.textContent = errText(r); return; }
+      if (!r.supported) { cMsg.textContent = "This Mac has no charge limit (a Mac laptop with macOS 26.4 or later has one)."; cRow.replaceChildren(); set(chg.cv, ""); return; }
+      set(chg.cv, r.limit >= 100 ? "Off" : r.limit + "%"); cMsg.textContent = chgNote;
+      const pick = (l) => btn(l >= 100 ? "Off" : l + "%", async (x) => { x.disabled = true; const q = await call("charge_set", { limit: l }); drawCharge(ok(q) ? q : r); if (!ok(q)) { cMsg.className = "msg err"; cMsg.textContent = errText(q); } }, l === r.limit ? "primary" : "");
+      cRow.replaceChildren(...r.limits.map(pick), ...(r.limit < 100 ? [btn("Charge to 100% once", async (x) => { x.disabled = true; const q = await call("charge_full"); x.disabled = false; if (ok(q)) toast("Charging to 100% this time"); else { cMsg.className = "msg err"; cMsg.textContent = errText(q); } })] : []));
+    };
+    cMsg.textContent = "Reading the charge limit…"; call("charge_get").then(drawCharge);
+    chg.append(cRow, cMsg);
 
     const power = card("Power", "power", "--misc-a", "--misc-b"), pRow = el("div", "pill");
     pRow.append(btn("Sleep display", () => call("power_action", { action: "display" })), btn("Sleep Mac", () => call("power_action", { action: "sleep" })));
@@ -591,14 +631,14 @@
     net.append(el("div", "sub", "Fixes sites that moved or still load from an old address. Wi-Fi on and off is on the Wi-Fi card."), nRow, nMsg);
 
     const awake = card("Keep awake", "power", "--disk-a", "--disk-b", ""), aRow = el("div", "pill");
-    tools.awakeCv = awake.cv; tools.awakeInfo = el("div", "sub");
+    tools.awakeCv = awake.cv; tools.awakeInfo = el("div", "sub"); tools.awakeAgents = el("div", "list");
     [[15, "15 min"], [30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [480, "8 h"], [0, "No limit"]].forEach(([m, l]) => aRow.append(btn(l, () => call("awake_start", { minutes: m }))));
     tools.awakeStop = btn("Stop", () => call("awake_set", { on: false }), "danger");
     aRow.append(tools.awakeStop);
     const aMin = el("input"), aCustom = el("div", "pill");
     aMin.type = "number"; aMin.min = 1; aMin.max = 1440; aMin.placeholder = "Minutes"; aMin.style.width = "96px";
     aCustom.append(aMin, btn("Start timer", () => { const m = Math.round(Number(aMin.value)); if (m >= 1 && m <= 1440) call("awake_start", { minutes: m }); }));
-    awake.append(tools.awakeInfo, aRow, aCustom);
+    awake.append(tools.awakeInfo, tools.awakeAgents, aRow, aCustom);
 
     const lidC = card("Lid action", "laptop", "--bad", "--disk-b", "");
     tools.lidC = lidC; tools.lidCv = lidC.cv; tools.lidInfo = el("div", "sub"); tools.lidRow = el("div", "pill"); tools.lidMsg = el("div", "msg err");
@@ -649,7 +689,7 @@
       }),
     );
     more.append(mRow, mMsg);
-    p.append(speed, tr, net, awake, lidC, power, timer, tools.hide, more);
+    p.append(speed, chg, tr, net, awake, lidC, power, timer, tools.hide, more);
   }
 
   // ------------------------------------------------------------ menu bar apps (shared by the dashboard and settings)
@@ -694,7 +734,9 @@
       const [n, total] = d.awake_stats || [0, 0];
       tools.awakeStop.hidden = !d.awake;
       set(tools.awakeCv, d.awake ? (d.awake_left != null ? dur(d.awake_left) + " left" : "On") : "Off");
-      set(tools.awakeInfo, (d.awake ? (d.awake_trigger ? "Started by a trigger. " : d.awake_left != null ? "Stays awake until the time is up. " : "Stays awake until you stop it. ") : "Keeps the Mac from sleeping. Pick how long. ") + (n ? `${n} session${n > 1 ? "s" : ""}, ${dur(total)} awake since launch.` : ""));
+      const ag = d.agents || [], agKey = JSON.stringify(ag);
+      if (tools.awakeAgents.dataset.k !== agKey) { tools.awakeAgents.dataset.k = agKey; tools.awakeAgents.replaceChildren(...ag.map((x) => liRow(x.name, x.working ? "working" : "idle"))); }
+      set(tools.awakeInfo, (d.awake ? (d.awake_trigger ? (d.awake_why ? d.awake_why + ": keeping the Mac awake. " : "Started by a trigger. ") : d.awake_left != null ? "Stays awake until the time is up. " : "Stays awake until you stop it. ") : "Keeps the Mac from sleeping. Pick how long. ") + (n ? `${n} session${n > 1 ? "s" : ""}, ${dur(total)} awake since launch.` : ""));
     }
     if (tools.lidInfo && d.lid) {
       const v = d.lid;
@@ -818,7 +860,8 @@
         row("Probe DNS resolvers", "Latency of your resolvers and 1.1.1.1 / 8.8.8.8 / 9.9.9.9", toggle(() => S.dns_probe, (v) => (S.dns_probe = v))),
         row("Detect captive portals", "Asks captive.apple.com once a minute", toggle(() => S.captive_check, (v) => (S.captive_check = v))),
         row("Revert DNS on captive portals", "Switch to the default DNS while a portal is up, restore afterwards. Asks for your password each time.", toggle(() => S.dns_auto_revert, (v) => (S.dns_auto_revert = v))),
-        row("Show public IP", "Asks api.ipify.org every 10 minutes (off by default)", toggle(() => S.public_ip, (v) => (S.public_ip = v)))),
+        row("Show public IP", "Asks api.ipify.org every 10 minutes (off by default)", toggle(() => S.public_ip, (v) => (S.public_ip = v))),
+        row("Data usage per app", "A nettop reading every 5 s while traffic flows, once a minute when idle (about 20 ms of CPU each). Connections that open and close in between count as Other", toggle(() => S.net_apps, (v) => (S.net_apps = v)))),
     ];
   }
 
@@ -882,7 +925,7 @@
   }
 
   function awakeGroups() {
-    const A = S.awake, list = (get, setv, ph) => text(() => get().join(", "), (v) => setv(v.split(",")), ph);
+    const A = S.awake, list = (get, setv, ph) => text(() => (get() || []).join(", "), (v) => setv(v.split(",")), ph);
     const num = (title, sub, key, max, suffix) => row(title, sub, number(() => A[key], (v) => (A[key] = v), 0, max, suffix));
     return [
       group("Sessions",
@@ -901,7 +944,16 @@
         num("Battery at or above", "0 = off", "battery_above", 100, "%"),
         num("CPU at or above", "0 = off", "cpu_above", 100, "%"),
         row("While these apps run", "Process names, comma separated", list(() => A.apps, (v) => (A.apps = v), "Xcode, Zoom")),
-        row("On these Wi-Fi networks", "Network names, comma separated. macOS asks once to let Top Frame read the name (Location Services); your location is never read", list(() => A.wifi, (v) => (A.wifi = v), "Home, Office"))),
+        row("On these Wi-Fi networks", "Network names, comma separated. macOS asks once to let Top Frame read the name (Location Services); your location is never read", list(() => A.wifi, (v) => (A.wifi = v), "Home, Office")),
+        row("While an external display is connected", null, toggle(() => A.external_display, (v) => (A.external_display = v))),
+        num("While the network moves faster than", "A download or upload; held a minute after it slows, and the screen may sleep. 0 = off", "net_kbps", 1000000, "KB/s")),
+      group("AI agents",
+        note("Keeps the Mac awake while a coding agent in a terminal works (Claude Code, OpenCode, Kilo Code, Codex, Gemini CLI, Aider…) and lets it sleep once it is done. Working means terminal output (the spinner) or 2% CPU or more from the agent and what it started; the screen may sleep meanwhile."),
+        row("While an AI agent works", null, toggle(() => A.agents, (v) => (A.agents = v))),
+        row("Done after it is quiet for", null, select([[1, "1 min"], [2, "2 min"], [5, "5 min"], [10, "10 min"], [30, "30 min"]], () => A.agent_idle_min || 2, (v) => (A.agent_idle_min = v))),
+        row("When the agents are done", "Only when nothing else keeps the Mac awake", select([["none", "Notify only"], ["display", "Sleep the display"], ["sleep", "Sleep the Mac"]], () => A.agent_end_action || "none", (v) => (A.agent_end_action = v))),
+        row("Keep agents working with the lid closed", "Uses the power helper (password once); normal sleep returns when they are done", toggle(() => A.agent_lid, (v) => (A.agent_lid = v))),
+        row("Agent commands", "Process names, exact case (the Claude app is not the claude command)", list(() => A.agent_names, (v) => (A.agent_names = v), "claude, opencode, kilo"))),
       group("Shortcuts", note("⌥⌘A starts or stops a session · Menu bar: Keep awake for…, or add the Keep awake module (a cup you click) · Terminal: barwatch awake 30 · URL: barwatch://awake?minutes=30")),
     ];
   }
