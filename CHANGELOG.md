@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0
+
+- **Sensors like Stats**: fan speeds (with min / max), whole-Mac power draw, power adapter / battery / GPU watts, voltages and currents from the SMC, plus average CPU clock per core cluster and GPU clock from the kernel's performance counters (no administrator access). New **Power & fans** dashboard card and two menu bar modules, **Power draw** and **Fan speed**, which only read three SMC keys (well under 1 ms) and cost no measurable CPU or memory. Fan control is left out (it needs a root helper writing the SMC; Stats no longer maintains it). On macOS 27 the CPU / Neural Engine / DRAM energy counters read zero for apps, so only blocks that report are shown.
+- **Dimble extras**: app launchers (the app's icon in the menu bar, a click opens it), Shortcut buttons, separators, AirDrop and Lock screen items, each its own item even in the single-item layout. `barwatch layout` prints the Hide sections as JSON and `barwatch layout set <json|file>` applies them (Dimble's Get / Set Menu Bar Layout); `barwatch move <app> visible|hidden|always-hidden` and `barwatch://move?icon=Tailscale&to=hidden`.
+- **Lidkill extras** (all off until you arm the lid action, as before): **cut power** mode (`halt -nq`, no disk flush), "opening the lid cancels" can be switched off, notification sound, **Lid Page** (a website with the countdown and a Cancel button, locked to that site, in its own short-lived process), **preview countdown**, **lid test** (`barwatch lid test 30`: logs lid changes, runs nothing) and a **diagnostic report** (`barwatch lid report`, or Copy in the menu). Arming installs the new power helper once if an older one is in place.
+- **Cut for speed**: the Liquid Glass and frosted dashboard materials (about 200 MB more graphics memory while open; the dashboard is always solid now), the global mouse-move monitor when hover reveal is off (it woke the app on every mouse move just to watch for clicks; now only clicks wake it), and IOReport sampling for the menu bar (clocks and block power are read only while the dashboard is open).
+- Measured on an M3 Max, macOS 27.2: tray process 14 MB (0.8.1: 15 MB), same or lower CPU.
+- The CLI passes every word after the command (`barwatch lid test 30`, `barwatch move Little Snitch hidden`).
+
 ## 0.8.1
 
 - **Ping through VPNs that block ICMP** (ProtonVPN and others): after 3 unanswered echoes, an ICMP target is measured over TCP port 443 instead of showing 100% loss and an outage, and the Network tab says "Measured by TCP 443 (ICMP blocked)". ICMP is tried again every 30 probes and takes over as soon as it answers. A real outage (TCP fails too) still shows as one.

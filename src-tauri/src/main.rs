@@ -15,6 +15,8 @@ mod charge;
 mod dns;
 #[cfg(target_os = "macos")]
 mod dock;
+#[cfg(target_os = "macos")]
+mod extras;
 mod fmt;
 mod hide;
 mod history;
@@ -29,6 +31,8 @@ mod mouse;
 mod netapps;
 mod ping;
 mod rpc;
+#[cfg(target_os = "macos")]
+mod sensors;
 mod settings;
 mod stats;
 mod tools;
@@ -55,18 +59,23 @@ Usage: barwatch [COMMAND]
   awake [on|off|min]  keep the Mac awake, for <min> minutes or until stopped
   timer <minutes>     start a timer; `timer stop` cancels it
   lid [on|off|min]    arm the lid action (power off on lid close), for <min> minutes,
-                      or: lid skip | lid cancel | lid status
+                      or: lid skip | cancel | status | preview | report | test [seconds]
   charge [80-100|off|full]
                       battery charge limit (macOS 26.4+): stop charging at that level,
                       switch it off, or charge to 100% once; no argument shows it
+  layout [set JSON|FILE]
+                      print the Hide sections as JSON, or set them (Dimble's layout actions)
+  move <app> visible|hidden|always-hidden
+                      put a menu bar app's icon in that section
   update              install the latest release now (also automatic)
   status              print the current state as JSON
   quit                quit the menu bar app
 
-Also: barwatch://toggle, barwatch://reveal-all, barwatch://timer?minutes=25 ...
+Also: barwatch://toggle, barwatch://reveal-all, barwatch://timer?minutes=25,
+      barwatch://move?icon=Tailscale&to=hidden ...
 ";
 
-const COMMANDS: [&str; 20] = [
+const COMMANDS: [&str; 22] = [
     "toggle",
     "hide",
     "reveal",
@@ -82,6 +91,8 @@ const COMMANDS: [&str; 20] = [
     "timer",
     "lid",
     "charge",
+    "layout",
+    "move",
     "update",
     "status",
     "quit",
@@ -119,15 +130,20 @@ fn main() {
             let kind = args.get(2).map_or("popover", String::as_str);
             let anchor = args.iter().position(|a| a == "--anchor").and_then(|j| args.get(j + 1)).and_then(|s| ui::parse_anchor(s));
             let focus = args.iter().position(|a| a == "--focus").and_then(|j| args.get(j + 1)).map(String::as_str);
-            let material = args.iter().position(|a| a == "--material").and_then(|j| args.get(j + 1)).map_or("glass", String::as_str);
+            let material = args.iter().position(|a| a == "--material").and_then(|j| args.get(j + 1)).map_or("solid", String::as_str);
             let keep = args.iter().position(|a| a == "--keep").and_then(|j| args.get(j + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
             ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material, keep);
         }
+        Some("--lidpage") => ui::run_lidpage(
+            args.get(2).map_or("", String::as_str),
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(25).clamp(1, 300),
+            args.get(4).map_or("preview", String::as_str),
+        ),
         #[cfg(target_os = "macos")]
         Some("--charge") => std::process::exit(charge::child_main(&args[2..])),
         Some("--help" | "-h") => print!("{HELP}"),
         Some("--version" | "-V") => println!("barwatch {}", env!("CARGO_PKG_VERSION")),
-        Some(cmd) if COMMANDS.contains(&cmd) => std::process::exit(cli(cmd, args.get(2).map(String::as_str))),
+        Some(cmd) if COMMANDS.contains(&cmd) => std::process::exit(cli(cmd, (args.len() > 2).then(|| args[2..].join(" ")).as_deref())),
         _ => app::run(),
     }
 }

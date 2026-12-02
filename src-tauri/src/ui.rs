@@ -281,82 +281,31 @@ fn popover_ready(w: tauri::WebviewWindow) {
 /// Corner radius of the dashboard panel; the page's `.app` uses the same value.
 const POP_RADIUS: f64 = 26.0;
 
-/// What really goes behind the page: `glass` (Liquid Glass, macOS 26+), `frosted` (blurred
-/// vibrancy) or `solid` (the page paints its own panel).
-fn effective_material(requested: &str) -> &'static str {
-    match requested {
-        "solid" => "solid",
-        "frosted" => "frosted",
-        _ if glass_available() => "glass",
-        _ => "frosted",
-    }
+/// The dashboard is always opaque: Liquid Glass and the frosted blur were removed in 0.9
+/// (about 200 MB more graphics memory while open). Old settings asking for them get this.
+fn effective_material(_: &str) -> &'static str {
+    "solid"
 }
 
+/// Clear window with a shadow; the opaque page draws the rounded panel.
 #[cfg(target_os = "macos")]
-fn glass_available() -> bool {
-    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn glass_available() -> bool {
-    false
-}
-
-/// Makes the window clear and puts the native material behind the transparent web view. Returns
-/// what ended up in place; every dynamic call is guarded, and any failure falls back to `solid`,
-/// where the page draws its own opaque, rounded panel on the clear window.
-#[cfg(target_os = "macos")]
-fn apply_material(w: &tauri::WebviewWindow, material: &'static str, radius: f64) -> &'static str {
+fn apply_material(w: &tauri::WebviewWindow, _: &'static str, radius: f64) -> &'static str {
     use objc2::{
         class, msg_send,
-        runtime::{AnyClass, AnyObject, Bool},
-        sel,
+        runtime::{AnyObject, Bool},
     };
-    use objc2_foundation::NSRect;
-    let Ok(ptr) = w.ns_window() else { return "solid" };
-    // SAFETY: `ptr` is this process's live NSWindow and we run on the main thread (the setup
-    // closure); every message is a documented AppKit setter or getter, and the NSGlassEffectView
-    // calls are only made after the class and the selector were found.
-    unsafe {
-        let win = ptr.cast::<AnyObject>();
-        let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
-        let _: () = msg_send![win, setOpaque: Bool::NO];
-        let _: () = msg_send![win, setBackgroundColor: clear];
-        let _: () = msg_send![win, setHasShadow: Bool::YES];
-        if material == "glass" {
-            let view: *mut AnyObject = msg_send![win, contentView];
-            if let (false, Some(cls)) = (view.is_null(), AnyClass::get(c"NSGlassEffectView")) {
-                let bounds: NSRect = msg_send![view, bounds];
-                let alloc: *mut AnyObject = msg_send![cls, alloc];
-                // Never released: the view lives as long as the window, which lives as long as this process.
-                let glass: *mut AnyObject = msg_send![alloc, initWithFrame: bounds];
-                if !glass.is_null() {
-                    let has: Bool = msg_send![glass, respondsToSelector: sel!(setCornerRadius:)];
-                    if has.as_bool() {
-                        let _: () = msg_send![glass, setCornerRadius: radius];
-                    }
-                    let _: () = msg_send![glass, setAutoresizingMask: 18usize]; // width and height sizable
-                    let nil: *mut AnyObject = std::ptr::null_mut();
-                    let _: () = msg_send![view, addSubview: glass, positioned: -1isize, relativeTo: nil]; // NSWindowBelow: under the web view
-                    return "glass";
-                }
-            }
+    if let Ok(ptr) = w.ns_window() {
+        // SAFETY: live NSWindow on the main thread (the setup closure); documented setters only.
+        unsafe {
+            let win = ptr.cast::<AnyObject>();
+            let clear: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+            let _: () = msg_send![win, setOpaque: Bool::NO];
+            let _: () = msg_send![win, setBackgroundColor: clear];
+            let _: () = msg_send![win, setHasShadow: Bool::YES];
         }
     }
-    if material == "solid" {
-        round_corners(w, radius);
-        return "solid";
-    }
-    let fx = tauri::window::EffectsBuilder::new()
-        .effect(tauri::window::Effect::Popover)
-        .state(tauri::window::EffectState::Active)
-        .radius(radius)
-        .build();
-    if w.set_effects(fx).is_ok() {
-        "frosted"
-    } else {
-        "solid"
-    }
+    round_corners(w, radius);
+    "solid"
 }
 
 /// Opaque page, rounded window: a clear window whose layer-backed content view clips to a rounded
@@ -487,6 +436,51 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
         .expect("failed to build the Top Frame UI");
     // The process ends when its only window closes.
     tauri_app.run(|_, _| {});
+}
+
+/// The Lid Page (from Lidkill): `url` in a window locked to its site, with the countdown and a
+/// Cancel button on top. A short-lived process of its own, ended by the tray when the countdown
+/// stops; Cancel asks the tray to stop it. `label` is the action's name, or "preview".
+pub fn run_lidpage(url: &str, secs: u64, label: &str) {
+    let (Ok(start), true) = (url.parse::<tauri::Url>(), crate::settings::valid_page_url(url)) else { return };
+    let host = start.host_str().unwrap_or_default().to_string();
+    let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) + secs * 1000;
+    let label = serde_json::to_string(label).unwrap_or_default();
+    let script = format!(
+        r#"(()=>{{const end={end},act={label};const add=()=>{{if(document.getElementById("__bwlid"))return;const d=document.createElement("div");d.id="__bwlid";d.style.cssText="position:fixed;z-index:2147483647;left:50%;top:14px;transform:translateX(-50%);background:rgba(24,24,27,.94);color:#fff;font:600 15px -apple-system,system-ui;padding:9px 10px 9px 16px;border-radius:12px;display:flex;gap:14px;align-items:center;box-shadow:0 8px 28px rgba(0,0,0,.4)";const t=document.createElement("span");const b=document.createElement("button");b.textContent="Cancel lid action";b.style.cssText="font:600 14px -apple-system,system-ui;padding:7px 12px;border-radius:8px;border:0;background:#ff453a;color:#fff;cursor:pointer";b.onclick=()=>{{location.href="barwatch-lid://cancel"}};d.append(t,b);(document.body||document.documentElement).append(d);const tick=()=>{{const s=Math.max(0,Math.ceil((end-Date.now())/1000));t.textContent=act==="preview"?"Preview: lid action in "+s+" s":"Top Frame will "+act+" in "+s+" s"}};tick();setInterval(tick,250)}};if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",add);else add()}})();"#
+    );
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let host = host.clone();
+            let w = WebviewWindowBuilder::new(app, "lidpage", WebviewUrl::External(start.clone()))
+                .title("Lid action")
+                .inner_size(980.0, 700.0)
+                .center()
+                .always_on_top(true)
+                .initialization_script(&script)
+                .on_navigation(move |u| {
+                    if u.scheme() == "barwatch-lid" {
+                        thread::spawn(|| {
+                            let _ = rpc::call_blocking("lid_cancel", Value::Null);
+                            std::process::exit(0);
+                        });
+                        return false;
+                    }
+                    // The configured site and its subdomains only.
+                    let h = u.host_str().unwrap_or_default();
+                    u.scheme() == "about" || h == host || h.ends_with(&format!(".{host}"))
+                })
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .on_download(|_, _| false)
+                .build()?;
+            let _ = w.set_focus();
+            Ok(())
+        })
+        .build(crate::context())
+        .expect("failed to build the lid page");
+    app.run(|_, _| {});
 }
 
 #[cfg(test)]

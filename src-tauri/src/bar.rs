@@ -31,7 +31,7 @@ const MAIN: &str = "main";
 /// The hide/reveal chevron.
 pub const CHEVRON: &str = "chevron";
 
-const LABELS: [(&str, &str); 12] = [
+const LABELS: [(&str, &str); 14] = [
     ("cpu", "CPU"),
     ("mem", "RAM"),
     ("gpu", "GPU"),
@@ -44,6 +44,8 @@ const LABELS: [(&str, &str); 12] = [
     ("clock", "TIME"),
     ("timer", "TIMER"),
     ("awake", "AWAKE"),
+    ("power", "PWR"),
+    ("fan", "FAN"),
 ];
 
 /// Everything besides the samples that a face can depend on.
@@ -57,6 +59,34 @@ pub struct Ctx {
     pub clock: (String, String),
     /// Keep awake: `None` off, `Some(None)` on until stopped, `Some(Some(s))` seconds left.
     pub awake: Option<Option<u64>>,
+}
+
+/// Dimble-style extras: launchers, buttons and separators with their own item even in the
+/// single-item layout, and never part of the combined picture.
+pub fn is_extra(m: &str) -> bool {
+    matches!(m, "airdrop" | "lock") || m.starts_with("app:") || m.starts_with("sc:") || m.starts_with("sep:")
+}
+
+/// Runs an extra's click; false for anything else.
+fn click_extra(module: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::extras;
+        if let Some(b) = module.strip_prefix("app:") {
+            extras::open_app(b);
+        } else if let Some(n) = module.strip_prefix("sc:") {
+            extras::run_shortcut(n);
+        } else if module == "airdrop" {
+            extras::airdrop();
+        } else if module == "lock" {
+            extras::lock_screen();
+        } else {
+            return is_extra(module);
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    is_extra(module)
 }
 
 /// What one status item shows: the widget parts and a plain-text description.
@@ -79,6 +109,19 @@ fn block(cfg: &Settings, label: &str, value: String, reserve: &'static str) -> P
 }
 
 /// Latency for the menu bar: the fastest host's last reply, `offline` when every host failed.
+fn power_tip(s: &Snapshot, w: f32) -> String {
+    let mut t = format!("Mac power draw {w:.1} W");
+    if let Some(x) = &s.sensors {
+        for (n, v) in &x.cpu_mhz {
+            t += &format!("\n{n}: {v:.0} MHz");
+        }
+        if let Some(g) = x.gpu_mhz {
+            t += &format!("\nGPU: {g:.0} MHz");
+        }
+    }
+    t
+}
+
 pub fn ping_text(cfg: &Settings, v: &ping::View) -> Option<String> {
     if v.targets.is_empty() {
         return None;
@@ -217,6 +260,24 @@ pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ct
             },
             None => dash("No temperature sensor"),
         },
+        "power" => match s.sensors.as_ref().and_then(|x| x.system_w) {
+            Some(w) => {
+                Face { parts: styled(style, block(cfg, label, format!("{w:.0}W"), "199W"), &[], 1.0, w / 150.0), tip: power_tip(s, w) }
+            }
+            None => dash("No power sensor on this Mac"),
+        },
+        "fan" => match s.sensors.as_ref().map(|x| &x.fans[..]).filter(|f| !f.is_empty()) {
+            Some(f) => {
+                // Rounded to 50 rpm: the picture (and its redraw) only changes when the speed does.
+                let rpm = (f.iter().map(|f| f.rpm).fold(0.0, f32::max) / 50.0).round() * 50.0;
+                let frac = f.iter().map(|f| if f.max > 0.0 { f.rpm / f.max } else { 0.0 }).fold(0.0, f32::max);
+                Face {
+                    parts: styled(style, block(cfg, label, format!("{rpm:.0}"), "9999"), &[], 1.0, frac),
+                    tip: f.iter().enumerate().map(|(i, f)| format!("Fan {}: {:.0} rpm", i + 1, f.rpm)).collect::<Vec<_>>().join("\n"),
+                }
+            }
+            None => dash("No fans on this Mac"),
+        },
         "wifi" => match &s.wifi {
             Some(w) if w.connected() => Face {
                 parts: vec![Part::Signal(w.bars()), block(cfg, label, w.rssi.to_string(), "-100")],
@@ -254,6 +315,15 @@ pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ct
             };
             Face { parts, tip }
         }
+        "airdrop" => Face { parts: vec![Part::Value { text: "AirDrop".into(), reserve: "" }], tip: "Open AirDrop".into() },
+        "lock" => Face { parts: vec![Part::Value { text: "Lock".into(), reserve: "" }], tip: "Lock the screen".into() },
+        m if m.starts_with("sep:") => Face { parts: vec![Part::Separator], tip: String::new() },
+        m if m.starts_with("sc:") => {
+            let name: String = m[3..].chars().take(16).collect();
+            Face { parts: vec![Part::Value { text: name, reserve: "" }], tip: format!("Run the Shortcut \u{201c}{}\u{201d}", &m[3..]) }
+        }
+        // Drawn once from the app's icon in `rebuild`.
+        m if m.starts_with("app:") => Face { parts: vec![], tip: String::new() },
         CHEVRON => Face {
             parts: vec![Part::Glyph { style: cfg.hide.chevron_style.clone(), open: ctx.hide_open }],
             tip: "Reveal or hide menu bar icons".into(),
@@ -264,7 +334,7 @@ pub fn face(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ct
 
 /// Every enabled module side by side in one image (single-item mode).
 pub fn combined(cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face {
-    let faces: Vec<Face> = cfg.bar.iter().map(|m| face(m, cfg, s, v, ctx)).collect();
+    let faces: Vec<Face> = cfg.bar.iter().filter(|m| !is_extra(m)).map(|m| face(m, cfg, s, v, ctx)).collect();
     let tip = faces.iter().map(|f| f.tip.clone()).collect::<Vec<_>>().join(" · ");
     let mut parts = vec![];
     for (i, f) in faces.into_iter().enumerate() {
@@ -281,7 +351,13 @@ pub fn combined(cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face
 
 /// Which status items exist for these settings, left to right.
 pub fn item_modules(cfg: &Settings) -> Vec<String> {
-    let mut modules = if cfg.bar_mode == "items" && !cfg.bar.is_empty() { cfg.bar.clone() } else { vec![MAIN.to_string()] };
+    let mut modules = if cfg.bar_mode == "items" && !cfg.bar.is_empty() {
+        cfg.bar.clone()
+    } else {
+        let mut m = vec![MAIN.to_string()];
+        m.extend(cfg.bar.iter().filter(|m| is_extra(m)).cloned());
+        m
+    };
     if cfg.hide.enabled && cfg.hide.chevron && hide::supported() {
         modules.insert(0, CHEVRON.to_string());
     }
@@ -314,7 +390,8 @@ fn click_handler(module: String) -> impl Fn(&TrayIcon<Wry>, TrayIconEvent) + Sen
         let app = tray.app_handle();
         match ev {
             TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } => {
-                if module == CHEVRON {
+                if click_extra(&module) {
+                } else if module == CHEVRON {
                     app::hide_toggle(app);
                 } else if module == "awake" {
                     app::awake_toggle(app);
@@ -348,18 +425,41 @@ pub fn rebuild(app: &AppHandle, bar: &mut Bar, cfg: &Settings, menu: &Menu<Wry>)
     let (snap, view, ctx) =
         (Snapshot::default(), ping::View::default(), Ctx { clock: clock(cfg), hide_open: hide::is_active(), ..Ctx::default() });
     for (i, module) in modules.iter().enumerate().rev() {
-        let f = face_for(module, cfg, &snap, &view, &ctx);
-        let img = widget::compose(&f.parts);
+        let mut f = face_for(module, cfg, &snap, &view, &ctx);
+        // An empty face (an idle camera light) is a hidden item.
+        let hidden = f.parts.is_empty() && !module.starts_with("app:");
+        let img = widget::compose(if f.parts.is_empty() { &[Part::Separator] } else { &f.parts });
         let key = hash(&img.rgba);
         let mut builder = TrayIconBuilder::with_id(format!("bar-{module}"))
-            .tooltip(&f.tip)
             .show_menu_on_left_click(false)
-            .on_tray_icon_event(click_handler(module.clone()))
-            .icon_templated(Image::new_owned(img.rgba, img.w, img.h));
+            .on_tray_icon_event(click_handler(module.clone()));
+        #[cfg(target_os = "macos")]
+        let icon = module.strip_prefix("app:").and_then(|b| crate::extras::app_icon(b, 36));
+        #[cfg(not(target_os = "macos"))]
+        let icon: Option<(String, Vec<u8>)> = None;
+        builder = match icon.as_ref().and_then(|(name, png)| Some((name, Image::from_bytes(png).ok()?))) {
+            Some((name, img)) => {
+                f.tip = format!("Open {name}");
+                builder.icon(img.to_owned())
+            }
+            None => {
+                if let Some(b) = module.strip_prefix("app:") {
+                    f.parts = vec![Part::Value { text: b.rsplit('.').next().unwrap_or(b).to_string(), reserve: "" }];
+                    let img = widget::compose(&f.parts);
+                    builder.icon_templated(Image::new_owned(img.rgba, img.w, img.h))
+                } else {
+                    builder.icon_templated(Image::new_owned(img.rgba, img.w, img.h))
+                }
+            }
+        };
+        builder = builder.tooltip(&f.tip);
         if i == 0 {
             builder = builder.menu(menu);
         }
         let tray = builder.build(app)?;
+        if hidden {
+            let _ = tray.set_visible(false);
+        }
         bar.items.push(Item { module: module.clone(), tray, parts: f.parts, picture: key, tip: f.tip, tip_at: Instant::now() });
     }
     bar.items.reverse();
@@ -370,7 +470,17 @@ pub fn rebuild(app: &AppHandle, bar: &mut Bar, cfg: &Settings, menu: &Menu<Wry>)
 /// item when its picture changed.
 pub fn update(bar: &mut Bar, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) {
     for it in &mut bar.items {
+        if it.module.starts_with("app:") {
+            continue;
+        }
         let f = face_for(&it.module, cfg, s, v, ctx);
+        if f.parts.is_empty() != it.parts.is_empty() {
+            let _ = it.tray.set_visible(!f.parts.is_empty());
+        }
+        if f.parts.is_empty() {
+            it.parts = f.parts;
+            continue;
+        }
         if f.parts != it.parts {
             let img = widget::compose(&f.parts);
             let key = hash(&img.rgba);

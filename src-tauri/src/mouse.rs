@@ -1,7 +1,7 @@
 //! Pointer rules for the hide feature (Dimble's hover reveal and "hide again when I click
 //! elsewhere"). A global mouse monitor tells us when the pointer rests in the menu bar's right
-//! part or a click lands below the bar. It only exists while one of those two options is on,
-//! because a global monitor wakes the process on every mouse move.
+//! part or a click lands below the bar. It only exists while a pointer option is on, and only
+//! follows mouse moves for hover reveal: a move monitor wakes the process on every move.
 
 /// A screen in global coordinates (origin bottom left) plus its menu bar height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,7 +129,8 @@ mod imp {
     }
 
     /// Main thread only. Replaces a previous monitor.
-    pub fn install(on_event: impl Fn(Event) + 'static) -> bool {
+    /// `moves`: also follow the pointer (hover reveal). Without it only clicks wake the process.
+    pub fn install(moves: bool, on_event: impl Fn(Event) + 'static) -> bool {
         let Some(mtm) = MainThreadMarker::new() else { return false };
         uninstall();
         INSIDE.with(|i| i.set(false));
@@ -156,7 +157,10 @@ mod imp {
                 on_event(Event::ClickAway);
             }
         });
-        let mask = NSEventMask::MouseMoved | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        if moves {
+            mask |= NSEventMask::MouseMoved;
+        }
         let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
         let ok = monitor.is_some();
         MONITOR.with(|m| *m.borrow_mut() = monitor);
@@ -176,7 +180,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::*;
-    pub fn install(_: impl Fn(Event) + 'static) -> bool {
+    pub fn install(_: bool, _: impl Fn(Event) + 'static) -> bool {
         false
     }
     pub fn uninstall() {}
