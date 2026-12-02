@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- **Top Frame looked like it never started** when Hide was on (macOS 27): the hiding was switched on before macOS had placed Top Frame's own menu bar items, and macOS then never shows items created under it, its own allow-list notwithstanding. Top Frame now creates its items first and hides two seconds later, and lifts the hiding while it rebuilds its items (adding a module, an extra or the chevron).
+
 ## 0.9.0
 
 - **Sensors like Stats**: fan speeds (with min / max), whole-Mac power draw, power adapter / battery / GPU watts, voltages and currents from the SMC, plus average CPU clock per core cluster and GPU clock from the kernel's performance counters (no administrator access). New **Power & fans** dashboard card and two menu bar modules, **Power draw** and **Fan speed**, which only read three SMC keys (well under 1 ms) and cost no measurable CPU or memory. Fan control is left out (it needs a root helper writing the SMC; Stats no longer maintains it). On macOS 27 the CPU / Neural Engine / DRAM energy counters read zero for apps, so only blocks that report are shown.

@@ -1364,12 +1364,34 @@ fn rebuild_bar(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || {
         let st = a.state::<AppState>();
         let cfg = lock(&st.cfg).clone();
+        // Items created while icons are hidden are never placed by macOS (Top Frame's own
+        // included): lift the hiding, rebuild, and hide again once they are on the bar.
+        let mode = hide::mode();
+        if hide::is_active() {
+            hide::deactivate();
+        }
         if let Some(m) = st.menu.get() {
             if let Err(e) = bar::rebuild(&a, &mut lock(&st.bar), &cfg, &m.menu) {
                 eprintln!("barwatch: menu bar items: {e}");
             }
         }
+        if mode != hide::Mode::All {
+            hide_after_placed(&a, mode);
+        }
         st.wake();
+    });
+}
+
+/// Hides (or reveals) once macOS has placed the status items: an assertion made before that
+/// swallows Top Frame's own icons for good, so the app looks like it never started.
+fn hide_after_placed(app: &AppHandle, mode: hide::Mode) {
+    let a = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // shortcut: fixed wait for macOS to place new items (well under a second here); poll the item frames if 2 s ever proves short.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if hide::mode() == hide::Mode::All {
+            hide_post(&a, mode);
+        }
     });
 }
 
@@ -2255,7 +2277,7 @@ pub fn run() {
                     let _ = handle.global_shortcut().register(sc);
                 }
                 if cfg.hide.enabled && hide::supported() {
-                    hide_post(&handle, hide::Mode::Hidden);
+                    hide_after_placed(&handle, hide::Mode::Hidden);
                     sync_mouse(&handle, &cfg.hide);
                 }
             }
