@@ -124,8 +124,16 @@ impl Engine {
 
 /// Shows a notification through the system. Fire and forget, never on the sampling path.
 pub fn notify(title: &str, body: &str) {
+    notify_sound(title, body, false);
+}
+
+/// `notify`, optionally with the system's alert sound.
+pub fn notify_sound(title: &str, body: &str, sound: bool) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"Top Frame\" subtitle \"{}\"", esc(body), esc(title));
+    let mut script = format!("display notification \"{}\" with title \"Top Frame\" subtitle \"{}\"", esc(body), esc(title));
+    if sound {
+        script += " sound name \"Sosumi\"";
+    }
     let _ = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)

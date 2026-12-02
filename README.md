@@ -140,12 +140,15 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - The lid must stay shut for the delay (0-60 s); opening it cancels. Cancel a countdown from the menu, or skip the next close.
 - Only on battery or only on the adapter, ignore while an external display is connected, notification, dry run, presets (Default, Safe, Desk, Guard, Battery), activity log.
 - Lid events come straight from IOKit (no polling), and the lid and conditions are checked again at the moment of action.
-- Arming asks for the administrator password once per Top Frame run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the four allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Top Frame quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run. Not ported from Lidkill: the "Lid Page" website window and the no-flush `nuke` mode.
+- Arming asks for the administrator password once per Top Frame run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Top Frame quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run.
+- Also from Lidkill: **cut power** (`halt -nq`, no disk flush), keep counting when the lid reopens (option), notification sound, **Lid Page** (a website with the countdown and Cancel, locked to that site), **preview countdown**, **lid test** (`barwatch lid test 30`, logs only) and a **diagnostic report** (`barwatch lid report`). Everything stays off until you arm it.
 
 ### Newer extras
 
 - Dashboard opens on the card of the menu bar item you clicked; `⌘1`–`⌘4` switch tabs, `⌘,` opens Settings, `Esc` closes.
-- Dashboard material: solid (default, lightest), real **Liquid Glass** (macOS 26+) or frosted blur; the see-through ones use about 200 MB more graphics memory while the dashboard is open.
+- The dashboard is always solid: the Liquid Glass and frosted materials were removed in 0.9 (about 200 MB more graphics memory while open).
+- **Power & fans** (Stats' Sensors): fan speeds, Mac power draw, adapter / battery / GPU watts, voltages, currents, CPU cluster and GPU clocks. Menu bar modules **Power draw** and **Fan speed** read three SMC keys per tick and cost no measurable CPU.
+- **Extras** (Dimble): app launchers with the app's icon, Shortcut buttons, separators, AirDrop and Lock screen items. `barwatch layout [set JSON|FILE]`, `barwatch move <app> visible|hidden|always-hidden`, `barwatch://move?icon=X&to=hidden`.
 - **Quit** a process from the Processes tab (asks twice).
 - **Sleep display** and **Sleep Mac** buttons.
 - Temperature in °C or °F, network speeds in bytes or bits.
@@ -172,10 +175,10 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 | Panel or row with hidden icons, type to find | 🟡 type-to-find list of menu bar apps (Tools tab); picking one reveals its icon |
 | Search the menu bar (⌥⌘K) | 🟡 ⌥⌘K opens that finder |
 | Keep Live Activities | ❌ |
-| Shortcuts actions, `dimble://` links | 🟡 CLI and `barwatch://` links (use them from Shortcuts with "Open URLs" or "Run Shell Script") |
+| Shortcuts actions, `dimble://` links | ✅ CLI and `barwatch://` links incl. `layout` get / set and `move` (use them from Shortcuts with "Open URLs" or "Run Shell Script") |
 | Per-display behavior | ❌ |
-| Built-in replacements (media, AirDrop, camera pill, focus...) | ❌ keep-awake and timer instead |
-| Separators, app launchers | ❌ |
+| Built-in replacements (media, AirDrop, camera pill, focus...) | 🟡 AirDrop, Lock screen, Shortcut buttons, keep-awake and timer; no media, Focus or camera pill (private or polling APIs) |
+| Separators, app launchers | ✅ |
 | Menu bar icon styles | ✅ six chevron styles |
 | Tighter icon spacing | 🟡 experimental, with a "Restart menu bar" button to apply it to the system's icons |
 | Update checks | ✅ daily check with a notification (can be switched off), plus a one-line installer |
@@ -202,14 +205,15 @@ Legend: ✅ done, 🟡 partly, ❌ not implemented.
 | Stats feature | Top Frame |
 | --- | --- |
 | CPU (usage, split, cores, load, uptime, top processes) | ✅ |
-| CPU frequency | ❌ needs privileged access |
+| CPU frequency | ✅ per cluster, plus GPU clock (IOReport, no privileges) |
 | GPU utilization | ✅ |
 | Memory (breakdown, swap, pressure, top processes) | ✅ |
 | Disk (usage, I/O, SMART, top processes) | ✅ |
 | Network (speed, totals, Wi-Fi, public IP, top processes) | ✅ |
 | Battery (health, cycles, power, adapter, top energy) | ✅ |
 | Sensors: temperatures | ✅ |
-| Sensors: voltage, power, fans, fan control | ❌ |
+| Sensors: voltage, power, fans | ✅ SMC + IOReport, menu bar modules for power and fans |
+| Fan control | ❌ needs a root helper writing the SMC (unmaintained in Stats too) |
 | Bluetooth device batteries | 🟡 Apple HID peripherals |
 | Multiple time zone clock | ✅ |
 | Widgets: mini, line, bar, pie, text, speed, battery | ✅ bars, line, gauge, ring, text (monochrome) |
@@ -234,7 +238,7 @@ Changing DNS or flushing the cache goes through macOS's own administrator dialog
 - **Hiding uses a private macOS 27 API** (`MenuBarClientCore` assessment mode, the same mechanism Dimble relies on). The call is accepted on macOS 27.2.1 and the Hidden / Revealed / All switching works, but the author could not look at the screen while developing (no screen-recording or accessibility access), so the visual result, including whether Top Frame's own items stay visible while others are hidden, is **unverified**. Hotkeys, `barwatch reveal` and `barwatch://reveal-all` always work even if the icons are gone. Apple may change the API in any point release, and it cannot be offered on older systems (the old "push icons off screen" trick no longer works on macOS 27). Hiding can only work per app, as in Dimble. Run from a bundled `.app`: an unbundled dev binary has no bundle id and hides its own items too.
 - Some Control Center extras (AirDrop, Focus, a running timer) are removed by macOS itself while hiding is active and return when it ends.
 - Notifications are delivered with `osascript`, so macOS attributes them to *Script Editor*.
-- Wi-Fi network names need a one-time Location Services permission (macOS rule); Top Frame never reads your location. Fans, voltage and CPU frequency are not available without privileged access.
+- Wi-Fi network names need a one-time Location Services permission (macOS rule); Top Frame never reads your location. Fan control is not offered. On macOS 27 the CPU / Neural Engine / DRAM energy counters read zero for apps; GPU power and all clocks work.
 - Apple Silicon first. Release builds are universal but only tested on arm64. Not notarized yet.
 - Menu bar space is finite: macOS silently drops items that do not fit. Show fewer modules or use the Hide feature.
 

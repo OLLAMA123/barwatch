@@ -31,6 +31,43 @@ mod iokit {
     }
 }
 
+#[cfg(target_os = "macos")]
+use crate::sensors::Reader as SensorReader;
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct SensorReader;
+#[cfg(not(target_os = "macos"))]
+impl SensorReader {
+    fn read(&mut self, _: bool) -> Sensors {
+        Sensors::default()
+    }
+    fn close(&mut self) {}
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Fan {
+    pub rpm: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+/// One SMC or IOReport reading: (name, value) in watts, volts or amperes.
+pub type Reading = (String, f32);
+
+/// Fans, power rails and clocks (`sensors`), read only while shown.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Sensors {
+    pub fans: Vec<Fan>,
+    pub power: Vec<Reading>,
+    pub voltage: Vec<Reading>,
+    pub current: Vec<Reading>,
+    /// Whole-Mac power draw (SMC "System Total"), watts.
+    pub system_w: Option<f32>,
+    /// Average clock per CPU cluster, MHz.
+    pub cpu_mhz: Vec<Reading>,
+    pub gpu_mhz: Option<f32>,
+}
+
 /// Samples kept per sparkline.
 pub const HIST: usize = 90;
 
@@ -124,6 +161,8 @@ pub struct Snapshot {
     pub cpu_temp: Option<f32>,
     pub gpu_temp: Option<f32>,
     pub bluetooth: Vec<iokit::Device>,
+    /// Fans, power, voltage, current, clocks.
+    pub sensors: Option<Sensors>,
 }
 
 /// What the caller needs this tick. Anything not asked for is not read.
@@ -137,6 +176,8 @@ pub struct Want {
     pub detail: bool,
     /// Count traffic per app (`netapps`).
     pub net_apps: bool,
+    /// Fans, power and clocks for a menu bar item (the dashboard reads them anyway).
+    pub sensors: bool,
 }
 
 pub struct Sampler {
@@ -167,6 +208,7 @@ pub struct Sampler {
     temps: Vec<Temp>,
     /// Sensor list, kept between ticks: enumerating it is far dearer than refreshing it.
     comps: Option<Components>,
+    sensors: SensorReader,
     #[cfg(target_os = "macos")]
     net_apps: crate::netapps::Tracker,
     net_apps_at: Option<Instant>,
@@ -276,6 +318,7 @@ impl Sampler {
             batt: None,
             temps: vec![],
             comps: None,
+            sensors: SensorReader::default(),
             #[cfg(target_os = "macos")]
             net_apps: crate::netapps::Tracker::default(),
             net_apps_at: None,
@@ -439,6 +482,11 @@ impl Sampler {
             s.temps = self.temps.clone();
         } else {
             self.comps = None;
+        }
+        if want.sensors || want.detail {
+            s.sensors = Some(self.sensors.read(want.detail));
+        } else {
+            self.sensors.close();
         }
         if want.wifi && !want.detail {
             s.wifi = crate::wifi::read();
@@ -615,7 +663,7 @@ mod tests {
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false };
+        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false, sensors: false };
         s.tick(&want);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let snap = s.tick(&want);

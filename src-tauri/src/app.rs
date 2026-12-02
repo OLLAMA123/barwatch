@@ -382,6 +382,12 @@ struct LidRt {
     /// Bumped whenever a countdown starts or is cancelled, so a stale one cannot fire.
     gen: u64,
     log: VecDeque<String>,
+    /// `lid test`: lid changes are logged (nothing runs) until then.
+    test_until: Option<Instant>,
+    /// The running countdown is a preview: it ends without doing anything.
+    preview: bool,
+    /// The Lid Page window's process.
+    page: Option<std::process::Child>,
 }
 
 fn lid_action_name(action: &str) -> &'static str {
@@ -389,6 +395,7 @@ fn lid_action_name(action: &str) -> &'static str {
         "reboot" => "restart",
         "hard" => "hard shut down",
         "hard-restart" => "hard restart",
+        "nuke" => "cut power (no disk flush)",
         _ => "power off",
     }
 }
@@ -415,6 +422,7 @@ fn sync_lid_menu(st: &AppState, force: bool) {
     };
     let action = lid_action_name(&lock(&st.cfg).lid.action);
     let title = match (pending, until) {
+        (Some(at), _) if lock(&st.lid).preview => format!("Lid Action · preview {} s", secs_until(at)),
         (Some(at), _) => format!("Lid Action · {action} in {} s", secs_until(at)),
         _ if !armed => "Lid Action".to_string(),
         (_, Some(u)) => format!("Lid Action · armed, {} left", span(secs_until(u))),
@@ -489,12 +497,28 @@ fn lid_power(st: &AppState, cfg: &LidSettings) {
 /// Every lid change, on the `bw-lid` thread.
 fn lid_event(app: &AppHandle, closed: bool) {
     let st = app.state::<AppState>();
-    if !closed {
-        let cancelled = {
-            let mut rt = lock(&st.lid);
-            rt.gen += 1;
-            rt.pending.take().is_some()
+    let cfg = lock(&st.cfg).lid.clone();
+    let testing = {
+        let mut rt = lock(&st.lid);
+        rt.test_until = rt.test_until.filter(|u| Instant::now() < *u);
+        rt.test_until.is_some() && !rt.armed
+    };
+    if testing {
+        let name = lid_action_name(&cfg.action);
+        let msg = match (closed, lid_blocked(&cfg)) {
+            (false, _) => "test: lid opened".to_string(),
+            (true, Some(why)) => format!("test: lid closed, would be ignored ({why})"),
+            (true, None) => format!("test: lid closed, would {name} after {} s", lid_secs(&cfg)),
         };
+        lid_log(&st, msg);
+        return;
+    }
+    if !closed {
+        if !cfg.cancel_on_open && lock(&st.lid).pending.is_some() {
+            lid_log(&st, "lid opened: the countdown keeps running (cancel it from the menu)");
+            return;
+        }
+        let cancelled = lid_stop_countdown(&st);
         if cancelled {
             lid_log(&st, "lid opened: countdown cancelled");
             sync_lid_menu(&st, false);
@@ -509,26 +533,81 @@ fn lid_event(app: &AppHandle, closed: bool) {
         sync_lid_menu(&st, false);
         return;
     }
-    let cfg = lock(&st.cfg).lid.clone();
     if let Some(why) = lid_blocked(&cfg) {
         lid_log(&st, format!("lid closed: ignored, {why}"));
         return;
     }
-    if cfg.delay_s == 0 {
+    if lid_secs(&cfg) == 0 {
         lid_fire(app, &cfg);
         return;
     }
-    let delay = Duration::from_secs(cfg.delay_s.into());
+    lid_countdown(app, &cfg, false);
+}
+
+/// Countdown length: the Lid Page's own (it needs time to be read), else the delay.
+fn lid_secs(cfg: &LidSettings) -> u32 {
+    if lid_page_on(cfg) {
+        cfg.page_secs
+    } else {
+        cfg.delay_s
+    }
+}
+
+fn lid_page_on(cfg: &LidSettings) -> bool {
+    cfg.page_enabled && crate::settings::valid_page_url(&cfg.page_url)
+}
+
+/// Ends a running countdown (and its Lid Page); true if one was running.
+fn lid_stop_countdown(st: &AppState) -> bool {
+    let mut rt = lock(&st.lid);
+    rt.gen += 1;
+    rt.preview = false;
+    if let Some(mut c) = rt.page.take() {
+        let _ = c.kill();
+        thread::spawn(move || c.wait());
+    }
+    rt.pending.take().is_some()
+}
+
+/// Opens the Lid Page: the site with the countdown on top, in its own short-lived process.
+fn lid_open_page(st: &AppState, cfg: &LidSettings, secs: u32, preview: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let child = std::process::Command::new(exe)
+        .args(["--lidpage", &cfg.page_url, &secs.to_string(), if preview { "preview" } else { lid_action_name(&cfg.action) }])
+        .env("BARWATCH_SOCK", rpc::socket_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    match child {
+        Ok(c) => lock(&st.lid).page = Some(c),
+        Err(e) => lid_log(st, format!("could not open the lid page: {e}")),
+    }
+}
+
+/// Starts the countdown to the action; a `preview` shows it (menu, Lid Page) and does nothing.
+fn lid_countdown(app: &AppHandle, cfg: &LidSettings, preview: bool) {
+    let st = app.state::<AppState>();
+    lid_stop_countdown(&st);
+    let secs = lid_secs(cfg).max(1);
+    let delay = Duration::from_secs(secs.into());
     let gen = {
         let mut rt = lock(&st.lid);
         rt.gen += 1;
         rt.pending = Some(Instant::now() + delay);
+        rt.preview = preview;
         rt.gen
     };
     let name = lid_action_name(&cfg.action);
-    lid_log(&st, format!("lid closed: {name} in {} s", cfg.delay_s));
-    if cfg.notify {
-        alerts::notify("Lid closed", &format!("Top Frame will {name} in {} s. Open the lid to cancel.", cfg.delay_s));
+    lid_log(
+        &st,
+        if preview { format!("preview: {name} in {secs} s (nothing will happen)") } else { format!("lid closed: {name} in {secs} s") },
+    );
+    if lid_page_on(cfg) {
+        lid_open_page(&st, cfg, secs, preview);
+    }
+    if cfg.notify && !preview {
+        let how = if cfg.cancel_on_open { "Open the lid to cancel." } else { "Cancel it from the menu." };
+        alerts::notify_sound("Lid closed", &format!("Top Frame will {name} in {secs} s. {how}"), cfg.sound);
     }
     sync_lid_menu(&st, false);
     st.wake();
@@ -536,23 +615,73 @@ fn lid_event(app: &AppHandle, closed: bool) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
         let st = a.state::<AppState>();
-        {
+        let preview = {
             let mut rt = lock(&st.lid);
-            if rt.gen != gen || rt.pending.take().is_none() || !rt.armed {
+            if rt.gen != gen || rt.pending.take().is_none() || !(rt.armed || rt.preview) {
                 return;
             }
-        }
+            std::mem::take(&mut rt.preview)
+        };
         sync_lid_menu(&st, false);
-        // Check again at the moment of action: settings, the lid itself and the conditions.
         let cfg = lock(&st.cfg).lid.clone();
-        if lid::closed() == Some(false) {
+        if preview {
+            lid_stop_countdown(&st);
+            lid_log(&st, format!("preview ended: would {} now", lid_action_name(&cfg.action)));
+            return;
+        }
+        // Check again at the moment of action: settings, the lid itself and the conditions.
+        if cfg.cancel_on_open && lid::closed() == Some(false) {
             lid_log(&st, "lid is open: cancelled");
+            lid_stop_countdown(&st);
         } else if let Some(why) = lid_blocked(&cfg) {
             lid_log(&st, format!("cancelled, {why}"));
+            lid_stop_countdown(&st);
         } else {
             lid_fire(&a, &cfg);
         }
     });
+}
+
+/// `lid test [seconds]`: logs lid changes and what would happen, runs nothing, needs no helper.
+fn lid_test(app: &AppHandle, secs: u64) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if !lid::has_lid() {
+        return Err("this Mac has no lid".into());
+    }
+    let a = app.clone();
+    lid::watch(move |closed| lid_event(&a, closed));
+    lock(&st.lid).test_until = Some(Instant::now() + Duration::from_secs(secs));
+    lid_log(&st, format!("test for {secs} s: close and open the lid, nothing will run (the Mac may sleep as usual)"));
+    Ok(())
+}
+
+/// Plain-text state for a bug report (`lid report`, "Copy diagnostic report").
+fn lid_report(st: &AppState) -> String {
+    let cfg = lock(&st.cfg).lid.clone();
+    let v = lid_view(st);
+    let mut t = format!(
+        "Top Frame {} lid report\nmacOS {}\nlid: {}  closed now: {:?}  external displays: {}\npower helper installed: {}  current: {}\narmed: {}  left: {:?}  countdown: {:?}  skip next: {}\n",
+        env!("CARGO_PKG_VERSION"),
+        sysinfo::System::long_os_version().unwrap_or_default(),
+        if v.supported { "yes" } else { "no" },
+        lid::closed(),
+        lid::external_displays(),
+        v.helper,
+        tools::helper_current(),
+        v.armed,
+        v.armed_left,
+        v.pending_left,
+        v.skip_next,
+    );
+    t += &format!(
+        "action: {}  delay: {} s  when: {}  ignore external: {}  cancel on open: {}  notify: {} (sound {})  dry run: {}  hook: {}  lid page: {} ({} s)\n\nlog (newest first):\n",
+        cfg.action, cfg.delay_s, cfg.when, cfg.ignore_external, cfg.cancel_on_open, cfg.notify, cfg.sound, cfg.dry_run, cfg.hook_enabled, cfg.page_enabled, cfg.page_secs
+    );
+    for l in v.log {
+        t += &l;
+        t.push('\n');
+    }
+    t
 }
 
 /// Arms the lid action, for `secs` or until disarmed.
@@ -564,6 +693,23 @@ fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
     }
     let a = app.clone();
     lid::watch(move |closed| lid_event(&a, closed));
+    // An older helper lacks newer actions: install this version's (one password prompt).
+    if tools::helper_installed() && !tools::helper_current() && !st.helper_starting.swap(true, Relaxed) {
+        let a = app.clone();
+        thread::spawn(move || {
+            let st = a.state::<AppState>();
+            lid_log(
+                &st,
+                match tools::helper_install() {
+                    Ok(()) => "power helper updated".to_string(),
+                    Err(e) => format!("power helper not updated ({e}): newer lid actions may not run"),
+                },
+            );
+            *lock(&st.nosleep) = None;
+            st.helper_starting.store(false, Relaxed);
+            sync_nosleep(&a);
+        });
+    }
     {
         let mut rt = lock(&st.lid);
         rt.armed = true;
@@ -596,9 +742,8 @@ fn lid_disarm(app: &AppHandle, why: &str) {
         }
         rt.armed = false;
         rt.until = None;
-        rt.pending = None;
-        rt.gen += 1;
     }
+    lid_stop_countdown(&st);
     lid_save_armed(&st, false);
     lid_log(&st, format!("disarmed ({why})"));
     sync_lid_menu(&st, true);
@@ -615,12 +760,7 @@ fn lid_skip(app: &AppHandle, on: bool) {
 
 fn lid_cancel(app: &AppHandle) {
     let st = app.state::<AppState>();
-    let cancelled = {
-        let mut rt = lock(&st.lid);
-        rt.gen += 1;
-        rt.pending.take().is_some()
-    };
-    if cancelled {
+    if lid_stop_countdown(&st) {
         lid_log(&st, "countdown cancelled from the menu");
     }
     sync_lid_menu(&st, true);
@@ -941,6 +1081,7 @@ fn spawn_sampler(app: AppHandle) {
                         wifi: has("wifi") || !aw.wifi.is_empty(),
                         detail: ui,
                         net_apps: cfg.net_apps,
+                        sensors: has("power") || has("fan"),
                     };
                     // Drains whatever the system frameworks autorelease on this run-loop-less thread.
                     let snap = objc2::rc::autoreleasepool(|_| sampler.tick(&want));
@@ -1087,6 +1228,9 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
             &lid_skip,
             &lid_cancel,
             &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "lid_preview", "Preview countdown", true, None::<&str>)?,
+            &MenuItem::with_id(app, "lid_test", "Test lid for 30 s (dry run)", true, None::<&str>)?,
+            &MenuItem::with_id(app, "lid_report", "Copy diagnostic report", true, None::<&str>)?,
             &MenuItem::with_id(app, "lid_settings", "Lid Action Settings…", true, None::<&str>)?,
         ],
     )?;
@@ -1183,6 +1327,23 @@ fn on_menu(app: &AppHandle, id: &str) {
             lid_skip(app, on);
         }
         "lid_cancel" => lid_cancel(app),
+        "lid_preview" => {
+            let cfg = lock(&st.cfg).lid.clone();
+            lid_countdown(app, &cfg, true);
+        }
+        "lid_test" => {
+            if let Err(e) = lid_test(app, 30) {
+                alerts::notify("Lid test", &e);
+            } else {
+                alerts::notify("Lid test", "For 30 s, closing and opening the lid is logged; nothing runs.");
+            }
+        }
+        "lid_report" => {
+            let report = lid_report(&st);
+            if tools::copy_text(&report) {
+                alerts::notify("Lid report copied", "Paste it into a bug report.");
+            }
+        }
         "lid_settings" => ui::open_section(app, "lid"),
         id if id.starts_with("awake_") => {
             if let Ok(m) = id[6..].parse::<u64>() {
@@ -1346,7 +1507,7 @@ fn on_mouse(app: &AppHandle, ev: mouse::Event) {
 fn sync_mouse(app: &AppHandle, cfg: &HideSettings) {
     if hide::supported() && cfg.enabled && (cfg.hover || cfg.click_away || cfg.middle_click || cfg.empty_click) {
         let a = app.clone();
-        let ok = mouse::install(move |ev| on_mouse(&a, ev));
+        let ok = mouse::install(cfg.hover, move |ev| on_mouse(&a, ev));
         debug(&format!("mouse monitor installed: {ok}"));
     } else {
         mouse::uninstall();
@@ -1599,10 +1760,22 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
             "skip" => lid_skip(app, true),
             "cancel" => lid_cancel(app),
             "status" => {}
+            "report" => return to_json(lid_report(&st)),
+            "preview" => {
+                let cfg = lock(&st.cfg).lid.clone();
+                lid_countdown(app, &cfg, true);
+            }
+            t if t == "test" || t.starts_with("test ") => {
+                let secs = t[4..].trim().parse::<u64>().unwrap_or(20);
+                if !(1..=300).contains(&secs) {
+                    return Err("use: barwatch lid test [1-300 seconds]".into());
+                }
+                lid_test(app, secs)?;
+            }
             "on" | "" => lid_arm(app, None)?,
             a => match a.parse::<u64>() {
                 Ok(m) if (1..=10_080).contains(&m) => lid_arm(app, Some(m * 60))?,
-                _ => return Err("use: barwatch lid on|off|<minutes>|skip|cancel|status".into()),
+                _ => return Err("use: barwatch lid on|off|<minutes>|skip|cancel|status|test [s]|preview|report".into()),
             },
         },
         "update" => {
@@ -1625,6 +1798,45 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
             return to_json(r?);
         }
         "status" => {}
+        // Dimble's Get / Set Menu Bar Layout: the sections as JSON, from text or a file.
+        "layout" => {
+            if arg.is_empty() || arg == "get" {
+                let h = lock(&st.cfg).hide.clone();
+                return to_json(json!({ "visible": h.visible, "always_hidden": h.always_hidden }));
+            }
+            let text = arg.strip_prefix("set ").unwrap_or(arg).trim();
+            let text =
+                if text.starts_with('{') { text.to_string() } else { std::fs::read_to_string(text).map_err(|e| format!("{text}: {e}"))? };
+            let v: Value = serde_json::from_str(&text).map_err(|e| format!("not a layout: {e}"))?;
+            let list = |k: &str| -> Vec<String> {
+                v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+            };
+            let mut new = (**lock(&st.cfg)).clone();
+            (new.hide.visible, new.hide.always_hidden) = (list("visible"), list("always_hidden"));
+            apply_settings(app, &st, new)?;
+        }
+        // `move <app name or bundle id> visible|hidden|always-hidden`, like `dimble://move`.
+        "move" => {
+            let (who, to) = arg.rsplit_once(' ').ok_or("use: barwatch move <app> visible|hidden|always-hidden")?;
+            let apps = on_main(app, || hide::running_apps(false)).await.unwrap_or_default();
+            let w = who.to_lowercase();
+            let bundle = apps
+                .iter()
+                .find(|a| a.id.to_lowercase() == w || a.name.to_lowercase() == w)
+                .map(|a| a.id.clone())
+                .or_else(|| (who.contains('.') && crate::settings::valid_module(&format!("app:{who}"))).then(|| who.to_string()))
+                .ok_or_else(|| format!("no running app called {who}"))?;
+            let mut new = (**lock(&st.cfg)).clone();
+            new.hide.visible.retain(|b| *b != bundle);
+            new.hide.always_hidden.retain(|b| *b != bundle);
+            match to {
+                "visible" => new.hide.visible.push(bundle),
+                "always-hidden" | "always_hidden" => new.hide.always_hidden.push(bundle),
+                "hidden" => {}
+                _ => return Err("the section is visible, hidden or always-hidden".into()),
+            }
+            apply_settings(app, &st, new)?;
+        }
         other => return Err(format!("unknown action `{other}`")),
     }
     to_json(json!({
@@ -1848,6 +2060,16 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             lid_cancel(app);
             to_json(lid_view(&st))
         }
+        "lid_preview" => {
+            let cfg = lock(&st.cfg).lid.clone();
+            lid_countdown(app, &cfg, true);
+            to_json(lid_view(&st))
+        }
+        "lid_test" => {
+            lid_test(app, args.get("seconds").and_then(Value::as_u64).unwrap_or(20).clamp(1, 300))?;
+            to_json(lid_view(&st))
+        }
+        "lid_report" => to_json(lid_report(&st)),
         "lid_helper_install" => {
             blocking(tools::helper_install).await??;
             lid_log(&st, "power helper installed: no more password prompts");
@@ -2088,7 +2310,8 @@ pub fn run() {
         RunEvent::Opened { urls } => {
             for url in urls.iter().filter(|u| u.scheme() == "barwatch") {
                 let action = url.host_str().unwrap_or("").to_string();
-                let arg = url.query_pairs().next().map(|(_, v)| v.into_owned()).unwrap_or_default();
+                // Every query value, in order: `move?icon=Tailscale&to=hidden` is "Tailscale hidden".
+                let arg = url.query_pairs().map(|(_, v)| v.into_owned()).collect::<Vec<_>>().join(" ");
                 let a = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = cli_action(&a, &action, &arg).await;

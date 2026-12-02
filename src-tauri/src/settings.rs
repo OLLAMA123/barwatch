@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 /// Modules that can appear in the menu bar, in the order the settings list them.
-pub const MODULES: [&str; 12] = ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer", "awake"];
+pub const MODULES: [&str; 14] =
+    ["cpu", "mem", "gpu", "disk", "net", "batt", "ping", "temp", "wifi", "clock", "timer", "awake", "power", "fan"];
 /// Widget styles a module can be drawn with. `auto` picks the module's default.
 pub const STYLES: [&str; 6] = ["auto", "bars", "line", "gauge", "ring", "text"];
 pub const CHEVRON_STYLES: [&str; 6] = ["chevron", "arrow", "dots", "eye", "line", "circle"];
 /// Dashboard backdrop: opaque (small), classic blur or real Liquid Glass (macOS 26+); the two translucent ones need a transparent page, which costs GPU memory.
-pub const MATERIALS: [&str; 3] = ["glass", "frosted", "solid"];
-/// What closing the lid does while the lid action is armed (Lidkill's modes, minus the
-/// no-flush `nuke`, which can lose data).
-pub const LID_ACTIONS: [&str; 4] = ["poweroff", "reboot", "hard", "hard-restart"];
+pub const MATERIALS: [&str; 1] = ["solid"];
+/// What closing the lid does while the lid action is armed (Lidkill's modes). `nuke` halts
+/// without flushing the disk cache: closest to pulling the power, and it can lose data.
+pub const LID_ACTIONS: [&str; 5] = ["poweroff", "reboot", "hard", "hard-restart", "nuke"];
 /// Power source the lid action is limited to.
 pub const LID_WHEN: [&str; 3] = ["any", "battery", "ac"];
 /// What happens when a timed keep-awake session runs out.
@@ -157,6 +158,16 @@ pub struct LidSettings {
     pub hook: String,
     /// Seconds the hook may run before it is stopped (1-30).
     pub hook_timeout_s: u32,
+    /// Opening the lid cancels a countdown (else only the menu or the Lid Page do).
+    pub cancel_on_open: bool,
+    /// The countdown notification plays a sound.
+    pub sound: bool,
+    /// Lid Page (from Lidkill): on lid close, show this site with the countdown and a Cancel
+    /// button (visible on an external display while the lid is shut).
+    pub page_enabled: bool,
+    pub page_url: String,
+    /// Countdown while the Lid Page shows (5-120 s).
+    pub page_secs: u32,
 }
 
 impl Default for LidSettings {
@@ -173,6 +184,11 @@ impl Default for LidSettings {
             hook_enabled: false,
             hook: String::new(),
             hook_timeout_s: 5,
+            cancel_on_open: true,
+            sound: false,
+            page_enabled: false,
+            page_url: String::new(),
+            page_secs: 25,
         }
     }
 }
@@ -188,6 +204,8 @@ impl LidSettings {
         }
         self.hook = self.hook.trim().chars().take(1024).collect();
         self.hook_timeout_s = self.hook_timeout_s.clamp(1, 30);
+        self.page_url = self.page_url.trim().chars().take(2048).collect();
+        self.page_secs = self.page_secs.clamp(5, 120);
     }
 }
 
@@ -417,6 +435,25 @@ pub fn normalize_target(raw: &str) -> Option<String> {
     Some(format!("tcp:{host}:{port}"))
 }
 
+/// A Lid Page address: plain http(s), a host, no spaces or quotes (it reaches a command line
+/// and a page script).
+pub fn valid_page_url(u: &str) -> bool {
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/'))
+        && u.len() <= 2048
+        && u.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '<' | '>' | '`'))
+}
+
+/// A menu bar item id: a module, or one of Dimble's extras (`airdrop`, `lock`,
+/// `sep:<n>`, `app:<bundle id>`, `sc:<Shortcut name>`).
+pub fn valid_module(m: &str) -> bool {
+    MODULES.contains(&m)
+        || matches!(m, "airdrop" | "lock")
+        || m.strip_prefix("sep:").is_some_and(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        || m.strip_prefix("app:").is_some_and(valid_bundle_id)
+        || m.strip_prefix("sc:").is_some_and(|n| (1..=64).contains(&n.chars().count()) && !n.chars().any(char::is_control))
+}
+
 fn valid_bundle_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
@@ -428,7 +465,8 @@ fn dedupe(v: &mut Vec<String>) {
 
 impl Settings {
     pub fn sanitize(&mut self) {
-        self.bar.retain(|m| MODULES.contains(&m.as_str()));
+        self.bar.retain(|m| valid_module(m));
+        dedupe(&mut self.bar);
         dedupe(&mut self.bar);
         if self.bar_mode != "single" {
             self.bar_mode = "items".into();
@@ -530,11 +568,24 @@ mod tests {
         assert_eq!((a.low_battery, a.cpu_above), (90, 100));
         assert_eq!((a.default_minutes, a.end_action.as_str(), a.max_temp_c), (1440, "none", 50));
         assert_eq!(a.apps, vec!["Xcode".to_string(), "xcode".to_string()]);
-        let mut s = Settings { material: "neon".into(), ..Default::default() };
-        s.lid = LidSettings { action: "nuke".into(), delay_s: 600, when: "solar".into(), hook_timeout_s: 0, ..Default::default() };
+        let mut s = Settings { material: "glass".into(), ..Default::default() };
+        assert!(valid_module("app:com.spotify.client") && valid_module("sc:Focus 25") && valid_module("sep:2") && valid_module("lock"));
+        assert!(!valid_module("app:bad id;rm") && !valid_module("sep:x") && !valid_module("sc:") && !valid_module("nope"));
+        assert!(
+            valid_page_url("https://example.com/lid?x=1") && !valid_page_url("javascript:alert(1)") && !valid_page_url("https://a.com/'x")
+        );
+        assert!(!valid_page_url("https://") && !valid_page_url("file:///etc/passwd"));
+        s.lid = LidSettings {
+            action: "explode".into(),
+            delay_s: 600,
+            when: "solar".into(),
+            hook_timeout_s: 0,
+            page_secs: 1,
+            ..Default::default()
+        };
         assert!(!s.lid.hook_enabled, "hooks are off by default");
         s.sanitize();
-        assert_eq!(s.lid.hook_timeout_s, 1);
+        assert_eq!((s.lid.hook_timeout_s, s.lid.page_secs), (1, 5));
         assert_eq!(s.material, "solid");
         assert_eq!((s.lid.action.as_str(), s.lid.delay_s, s.lid.when.as_str()), ("poweroff", 60, "any"));
     }

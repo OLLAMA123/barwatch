@@ -457,9 +457,23 @@ pub fn helper_fifo() -> String {
     format!("/var/run/{HELPER_LABEL}.fifo")
 }
 
+/// Puts `text` on the clipboard.
+pub fn copy_text(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut c) = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn() else { return false };
+    let ok = c.stdin.take().is_some_and(|mut i| i.write_all(text.as_bytes()).is_ok());
+    c.wait().is_ok_and(|s| s.success()) && ok
+}
+
 /// Whether the helper is installed (it then starts with the Mac and needs no password again).
 pub fn helper_installed() -> bool {
     std::path::Path::new(&helper_plist()).exists() && std::path::Path::new(&helper_script()).exists()
+}
+
+/// Whether the installed helper is this version's (an older one lacks newer lid actions, so
+/// arming installs it again).
+pub fn helper_current() -> bool {
+    std::fs::read_to_string(helper_script()).is_ok_and(|s| s == HELPER)
 }
 
 /// Sends one command line to the helper; `false` when it is not listening.
@@ -478,9 +492,9 @@ fn helper_send_to(path: &str, cmd: &str) -> bool {
         .is_ok()
 }
 
-/// The helper, a LaunchDaemon run by root. It understands six allow-listed commands and nothing
+/// The helper, a LaunchDaemon run by root. It understands eight allow-listed commands and nothing
 /// else: `nosleep <pid>` switches sleep off while that process (Barwatch) lives, `sleep`
-/// switches it back on, and the four lid actions. Sleep is switched back on at every start
+/// switches it back on, `quit`, and the five lid actions. Sleep is switched back on at every start
 /// (boot, crash restart) and as soon as the owning process is gone. An idle helper only runs
 /// shell builtins (`read`, `kill`, `case`), so it costs nothing while it waits.
 /// `$1` = uid allowed to send commands, `$2` = pipe path.
@@ -502,6 +516,7 @@ while :; do
       reboot) restore; /sbin/shutdown -r now;;
       hard) restore; /bin/sync; /sbin/halt -q;;
       hard-restart) restore; /bin/sync; /sbin/reboot -q;;
+      nuke) restore; /sbin/halt -nq;;
       quit) restore; exit 0;;
     esac
   fi

@@ -14,6 +14,7 @@
     if (text != null) e.textContent = text;
     return e;
   };
+  const wrapEl = (cls, ...kids) => { const d = el("div", cls); d.append(...kids); return d; };
   /** Builds an element from a trusted static template (never put data into these). */
   const tpl = (html) => { const d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstElementChild; };
   const refs = (node) => { const r = {}; $$("[data-r]", node).forEach((n) => (r[n.dataset.r] = n)); return r; };
@@ -230,11 +231,12 @@
     ov.batt = card("Battery", "batt", "--batt-a", "--batt-b", ""); ov.batt.hidden = true; ov.batt.body = el("div"); ov.batt.append(ov.batt.body);
     ov.gpu = card("GPU", "gpu", "--gpu-a", "--gpu-b", ""); ov.gpu.hidden = true; ov.gpu.spark = sparkEl("var(--gpu-a)"); ov.gpu.extra = el("div"); ov.gpu.append(ov.gpu.spark, ov.gpu.extra);
     ov.sens = card("Sensors", "temp", "--temp-a", "--temp-b", ""); ov.sens.hidden = true; ov.sens.body = el("div"); ov.sens.append(ov.sens.body);
+    ov.pwr = card("Power & fans", "power", "--batt-a", "--temp-a", ""); ov.pwr.hidden = true; ov.pwr.body = el("div"); ov.pwr.append(ov.pwr.body);
     ov.bt = card("Bluetooth", "bt", "--net-b", "--cpu-b", ""); ov.bt.hidden = true; ov.bt.body = el("div"); ov.bt.append(ov.bt.body);
     ov.clk = card("Clocks", "clock", "--misc-a", "--misc-b", ""); ov.clk.hidden = true; ov.clk.body = el("div"); ov.clk.append(ov.clk.body);
     // Menu bar module ids, so a click on a menu bar item can open its card.
-    Object.entries({ cpu: ov.cpu, mem: ov.mem, net: ov.net, wifi: ov.wifi, disk: ov.disk, batt: ov.batt, gpu: ov.gpu, temp: ov.sens, bt: ov.bt, clock: ov.clk }).forEach(([k, c]) => (c.dataset.m = k));
-    p.append(ov.cpu, ov.mem, ov.net, ov.wifi, ov.disk, ov.batt, ov.gpu, ov.sens, ov.bt, ov.clk);
+    Object.entries({ cpu: ov.cpu, mem: ov.mem, net: ov.net, wifi: ov.wifi, disk: ov.disk, batt: ov.batt, gpu: ov.gpu, temp: ov.sens, "power fan": ov.pwr, bt: ov.bt, clock: ov.clk }).forEach(([k, c]) => (c.dataset.m = k));
+    p.append(ov.cpu, ov.mem, ov.net, ov.wifi, ov.disk, ov.batt, ov.gpu, ov.sens, ov.pwr, ov.bt, ov.clk);
   }
 
   /** Opened from a menu bar item: show that module's tab and card, with a short highlight. */
@@ -247,7 +249,7 @@
     }
     const tab = { ping: "net", timer: "tools" }[m];
     if (tab) { selectTab(tab, true); return; }
-    const c = $(`#p-ov [data-m=${m}]`);
+    const c = $(`#p-ov [data-m~=${m}]`);
     if (!c || c.hidden) return;
     c.scrollIntoView({ block: "start" });
     c.classList.add("flash"); setTimeout(() => c.classList.remove("flash"), 1300);
@@ -355,6 +357,21 @@
         const t = el("button", "link", sensorsOpen ? "Group sensors" : `Show all ${s.temps.length}`); t.addEventListener("click", () => { sensorsOpen = !sensorsOpen; updateOverview(lastDash); });
         return [listEl(rows), t];
       });
+    }
+    const x = s.sensors, has = x && (x.fans.length || x.power.length || x.cpu_mhz.length);
+    ov.pwr.hidden = !has;
+    if (has) {
+      const w = (v) => (Math.abs(v) < 10 ? v.toFixed(2) : v.toFixed(1)) + " W", mhz = (v) => (v >= 1000 ? (v / 1000).toFixed(2) + " GHz" : v.toFixed(0) + " MHz");
+      if (x.system_w != null) set(ov.pwr.cv, x.system_w.toFixed(0) + " W");
+      const rows = [
+        ...x.fans.map((f, i) => [`Fan ${x.fans.length > 1 ? i + 1 : ""}`.trim(), f.rpm > 0 ? `${f.rpm.toFixed(0)} rpm` : `off (${f.min.toFixed(0)}–${f.max.toFixed(0)} rpm)`]),
+        ...x.cpu_mhz.map(([n, v]) => [n, mhz(v)]),
+        x.gpu_mhz != null ? ["GPU clock", mhz(x.gpu_mhz)] : null,
+        ...x.power.map(([n, v]) => [n, w(v)]),
+        ...x.voltage.map(([n, v]) => [n + " voltage", v.toFixed(2) + " V"]),
+        ...x.current.map(([n, v]) => [n + " current", v.toFixed(2) + " A"]),
+      ];
+      swap(ov.pwr.body, rows.join(), () => [kvEl(rows)]);
     }
     ov.bt.hidden = !s.bluetooth.length;
     if (s.bluetooth.length) { const rows = s.bluetooth.map((x) => [x.name, x.percent + "%"]); swap(ov.bt.body, rows.join(), () => [listEl(rows)]); }
@@ -755,7 +772,12 @@
   }
 
   // ------------------------------------------------------------ settings
-  const MODS = [["cpu", "CPU"], ["mem", "Memory"], ["gpu", "GPU"], ["disk", "Disk"], ["net", "Network speed"], ["batt", "Battery"], ["ping", "Ping"], ["temp", "CPU temperature"], ["wifi", "Wi-Fi signal"], ["clock", "Clock"], ["timer", "Timer"], ["awake", "Keep awake (click toggles)"]];
+  const MODS = [["cpu", "CPU"], ["mem", "Memory"], ["gpu", "GPU"], ["disk", "Disk"], ["net", "Network speed"], ["batt", "Battery"], ["ping", "Ping"], ["temp", "CPU temperature"], ["wifi", "Wi-Fi signal"], ["clock", "Clock"], ["timer", "Timer"], ["awake", "Keep awake (click toggles)"], ["power", "Power draw (W)"], ["fan", "Fan speed"]];
+  const appNames = {};
+  const EXTRA_NAMES = { airdrop: "AirDrop", lock: "Lock screen" };
+  const isExtra = (id) => id in EXTRA_NAMES || /^(app|sc|sep):/.test(id);
+  const modName = (id) => (MODS.find((m) => m[0] === id) || [])[1] || EXTRA_NAMES[id]
+    || (id.startsWith("app:") ? "Open " + (appNames[id.slice(4)] || id.slice(4)) : id.startsWith("sc:") ? "Shortcut: " + id.slice(3) : id.startsWith("sep:") ? "Separator" : id);
   const STYLES = [["auto", "Automatic"], ["text", "Text"], ["bars", "Bar graph"], ["line", "Line graph"], ["gauge", "Capsule"], ["ring", "Ring"]];
   const SYS = [[2, "Clock"], [8, "Control Center"], [6, "Wi-Fi"], [1, "Bluetooth"], [0, "Battery"], [5, "Sound"], [3, "Displays"], [4, "Keyboard"], [7, "Screen Mirroring"]];
   const SPEEDS = [[1, "1 s"], [2, "2 s"], [3, "3 s"], [5, "5 s"], [10, "10 s"], [30, "30 s"]];
@@ -806,10 +828,10 @@
     const wrap = el("div", "mods2");
     const redraw = () => {
       wrap.replaceChildren(...order().map((id) => {
-        const on = S.bar.includes(id), name = MODS.find((m) => m[0] === id)[1], r = el("div", "modrow" + (on ? "" : " off"));
+        const on = S.bar.includes(id), name = modName(id), r = el("div", "modrow" + (on ? "" : " off")), extra = isExtra(id);
         const cb = el("input"); cb.type = "checkbox"; cb.checked = on;
         cb.addEventListener("change", () => { S.bar = cb.checked ? [...S.bar, id] : S.bar.filter((m) => m !== id); save(); redraw(); });
-        const sel = select(STYLES, () => S.widgets[id] || "auto", (v) => { if (v === "auto") delete S.widgets[id]; else S.widgets[id] = v; });
+        const sel = extra ? el("span") : select(STYLES, () => S.widgets[id] || "auto", (v) => { if (v === "auto") delete S.widgets[id]; else S.widgets[id] = v; });
         const up = btn("↑", () => { const i = S.bar.indexOf(id); if (i > 0) { [S.bar[i - 1], S.bar[i]] = [S.bar[i], S.bar[i - 1]]; save(); redraw(); } }, "mini");
         const dn = btn("↓", () => { const i = S.bar.indexOf(id); if (i >= 0 && i < S.bar.length - 1) { [S.bar[i + 1], S.bar[i]] = [S.bar[i], S.bar[i + 1]]; save(); redraw(); } }, "mini");
         r.append(cb, el("span", "grow", name), sel, up, dn); up.disabled = dn.disabled = !on; return r;
@@ -819,6 +841,17 @@
     const sel = el("select"); [["items", "Separate items"], ["single", "One combined item"]].forEach(([v, l]) => { const o = el("option", "", l); o.value = v; sel.append(o); });
     sel.value = S.bar_mode || "items"; sel.addEventListener("change", () => { S.bar_mode = sel.value; save(); });
     const modsRow = el("div", "set col"); modsRow.append(el("div", "t", "Modules, order and widget style"), wrap);
+    const add = (id) => { if (!S.bar.includes(id)) { S.bar = [...S.bar, id]; save(); redraw(); } };
+    const appSel = el("select"), scIn = el("input");
+    scIn.type = "text"; scIn.placeholder = "Shortcut name";
+    call("running_apps").then((a) => { if (!ok(a)) return; a.forEach((x) => (appNames[x.id] = x.name)); redraw(); appSel.replaceChildren(el("option", "", "Pick an app…"), ...a.filter((x) => x.id !== "com.apple.systemuiserver").map((x) => { const o = el("option", "", x.name); o.value = x.id; return o; })); });
+    appSel.addEventListener("change", () => { if (appSel.value) add("app:" + appSel.value); appSel.selectedIndex = 0; });
+    const extrasRows = [
+      row("App launcher", "The app's icon in the menu bar: a click opens it. Also the fix for apps whose own icon cannot be hidden", appSel),
+      row("Shortcut button", "Runs a Shortcut from the Shortcuts app", wrapEl("pill", scIn, btn("Add", () => { const n = scIn.value.trim(); if (n) { add("sc:" + n); scIn.value = ""; } }))),
+      row("Separator", "A thin divider; ⌘-drag it anywhere", btn("Add", () => { let n = 1; while (S.bar.includes("sep:" + n)) n++; add("sep:" + n); })),
+      row("AirDrop · Lock screen", null, wrapEl("pill", btn("Add AirDrop", () => add("airdrop")), btn("Add Lock", () => add("lock")))),
+    ];
     return [
       group("Layout",
         row("Style", "One item per module like Stats, or everything in one item", sel),
@@ -827,6 +860,7 @@
         row("Update every", "Longer intervals use less energy", select(SPEEDS, () => S.bar_interval_s, (v) => (S.bar_interval_s = v))),
         row("On battery, update every", "Saves battery while unplugged", select([[0, "Same as above"], [10, "10 s"], [30, "30 s"], [60, "1 min"]], () => S.battery_interval_s || 0, (v) => (S.battery_interval_s = v)))),
       group("Modules", modsRow),
+      group("Extras (like Dimble)", ...extrasRows, note("Extras get their own item even in the single-item layout. Untick one to remove it.")),
       group("Troubleshooting", row("Items not showing?", "macOS 26 and later ask you to allow each app under System Settings › Menu Bar. A full menu bar also hides items: show fewer modules.", btn("Open Menu Bar settings", () => call("open_menubar_settings")))),
     ];
   }
@@ -958,9 +992,9 @@
     ];
   }
 
-  const LID_ACTIONS = [["poweroff", "Power off"], ["reboot", "Restart"], ["hard", "Hard shut down"], ["hard-restart", "Hard restart"]];
+  const LID_ACTIONS = [["poweroff", "Power off"], ["reboot", "Restart"], ["hard", "Hard shut down"], ["hard-restart", "Hard restart"], ["nuke", "Cut power (no disk flush, can lose data)"]];
   const LID_PRESETS = [
-    ["Default", "Power off after 1 s, always. Also turns the hook off", { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false, hook_enabled: false }],
+    ["Default", "Power off after 1 s, always. Also turns the hook and the lid page off", { action: "poweroff", delay_s: 1, when: "any", ignore_external: false, notify: false, dry_run: false, hook_enabled: false, page_enabled: false, cancel_on_open: true }],
     ["Safe", "Power off after 5 s, with a notification", { action: "poweroff", delay_s: 5, when: "any", ignore_external: false, notify: true }],
     ["Desk", "Power off after 3 s, ignored with an external display", { action: "poweroff", delay_s: 3, when: "any", ignore_external: true }],
     ["Guard", "Hard shut down at once, silently", { action: "hard", delay_s: 0, when: "any", ignore_external: false, notify: false }],
@@ -986,8 +1020,10 @@
     const controls = () => [
       group("Action",
         row("When the lid closes", "Hard modes skip apps' save prompts: unsaved work is lost", select(LID_ACTIONS, () => L.action, (v) => (L.action = v))),
-        row("Delay", "The lid must stay shut this long. Opening it cancels", number(() => L.delay_s, (v) => (L.delay_s = v), 0, 60, "s")),
+        row("Delay", "The lid must stay shut this long", number(() => L.delay_s, (v) => (L.delay_s = v), 0, 60, "s")),
+        row("Opening the lid cancels", "Off: the countdown keeps running; cancel it from the menu or the lid page", toggle(() => L.cancel_on_open, (v) => (L.cancel_on_open = v))),
         row("Notify when the countdown starts", null, toggle(() => L.notify, (v) => (L.notify = v))),
+        row("…with a sound", null, toggle(() => L.sound, (v) => (L.sound = v))),
         row("Dry run", "Log what would happen instead of doing it. Use it to test", toggle(() => L.dry_run, (v) => (L.dry_run = v)))),
       group("Only when",
         row("Power source", null, select([["any", "Always"], ["battery", "On battery only"], ["ac", "On the power adapter only"]], () => L.when, (v) => (L.when = v))),
@@ -1000,11 +1036,25 @@
         row("Time limit", "1-30 s", number(() => L.hook_timeout_s, (v) => (L.hook_timeout_s = v), 1, 30, "s")),
         (() => {
           const m = el("div", "msg");
-          return row("Try it", "Runs the script now with BARWATCH_LID_TEST=1. Nothing powers off", el("div", "", btn("Run script now", async (b) => {
+          return row("Try it", "Runs the script now with BARWATCH_LID_TEST=1. Nothing powers off", wrapEl("", btn("Run script now", async (b) => {
             b.disabled = true; m.className = "msg"; m.textContent = "Running…";
             const r = await call("lid_hook_test", { path: L.hook || "", timeout: L.hook_timeout_s }); b.disabled = false;
             m.className = ok(r) ? "msg" : "msg err"; m.textContent = ok(r) ? r : errText(r);
           }), m));
+        })()),
+      group("Lid page",
+        note("Like Lidkill's Lid Page: when the lid closes, a window shows this website with the countdown and a Cancel button (on an external display while the lid is shut). It stays on that site: no other sites, pop-ups or downloads. It runs in its own short-lived process."),
+        row("Show a website on lid close", null, toggle(() => L.page_enabled, (v) => (L.page_enabled = v))),
+        row("Website", "http:// or https://", text(() => L.page_url || "", (v) => (L.page_url = v.trim()), "https://example.com")),
+        row("Countdown with the page", "5-120 s, instead of the delay", number(() => L.page_secs, (v) => (L.page_secs = v), 5, 120, "s"))),
+      group("Try it",
+        (() => {
+          const m = el("div", "msg");
+          const say = (r, t) => { m.className = ok(r) ? "msg" : "msg err"; m.textContent = ok(r) ? t : errText(r); };
+          return wrapEl("", wrapEl("pill",
+            btn("Preview countdown", async () => say(await call("lid_preview"), "Previewing: the menu (and the lid page) count down, then nothing happens.")),
+            btn("Test the lid for 30 s", async () => say(await call("lid_test", { seconds: 30 }), "For 30 s, close and open the lid: each change is logged below. Nothing runs.")),
+            btn("Copy diagnostic report", async () => { const r = await call("lid_report"); if (ok(r)) { try { await navigator.clipboard.writeText(r); } catch { } } say(r, "Report copied."); })), m);
         })()),
       group("Presets", ...LID_PRESETS.map(([name, sub, p]) => row(name, sub, btn("Use", () => { Object.assign(L, p); save(); box.replaceChildren(...controls()); })))),
     ];
@@ -1012,7 +1062,7 @@
     return [
       group("Status", info, ctl, hMsg, helper, note("While armed, sleep is off so the Mac stays on with the lid shut until the action runs. Disarming needs no password and restores normal sleep, as does quitting Top Frame. Armed until you stop it stays armed across restarts; timed arms do not.")),
       box,
-      group("Activity", log, note("Shortcuts: menu bar › Lid Action · Terminal: barwatch lid on | lid 60 | lid off | lid skip")),
+      group("Activity", log, note("Shortcuts: menu bar › Lid Action · Terminal: barwatch lid on | lid 60 | lid off | lid skip | lid test 30 | lid preview | lid report")),
     ];
   }
 
@@ -1061,7 +1111,6 @@
       group("Appearance",
         row("Temperature", "Dashboard and sensors", select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", "Dashboard and process lists", select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v))),
-        row("Dashboard material", "Liquid Glass (macOS 26 or later) and Frosted make the dashboard see-through, but use about 200 MB more graphics memory while it is open. Solid is lightest. Applies the next time the dashboard opens.", select([["solid", "Solid (lightest)"], ["glass", "Liquid Glass"], ["frosted", "Frosted"]], () => S.material || "solid", (v) => (S.material = v))),
         row("Keep the dashboard ready after closing", "Opening it again within this time is instant. Then its memory is freed. Off is lightest", select([[0, "Off"], [5, "5 s"], [15, "15 s"], [30, "30 s"], [60, "1 min"]], () => S.ui_keep_s ?? 5, (v) => (S.ui_keep_s = v)))),
       group("Monitoring",
         row("Pause monitoring", "Stops sampling entirely", toggle(() => S.paused, (v) => (S.paused = v))),
