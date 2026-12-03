@@ -507,6 +507,21 @@ pub fn anchor(bar: &Bar) -> Option<tauri::Rect> {
     bar.items.first().and_then(|it| it.tray.rect().ok().flatten())
 }
 
+/// Whether macOS left one of our items off the bar: an item it never placed sits at the bottom
+/// of the screen with no height. Happens to items (re)created while icons are hidden.
+pub fn unplaced(bar: &Bar) -> bool {
+    bar.items.iter().filter(|it| !it.parts.is_empty() || it.module.starts_with("app:")).any(|it| {
+        it.tray.rect().ok().flatten().is_none_or(|r| {
+            let (h, x) = match (r.size, r.position) {
+                (tauri::Size::Physical(s), tauri::Position::Physical(p)) => (s.height as f64, p.x as f64),
+                (tauri::Size::Logical(s), tauri::Position::Logical(p)) => (s.height, p.x),
+                _ => return false,
+            };
+            h <= 0.0 || x == 0.0
+        })
+    })
+}
+
 /// One line per status item with its on-screen rectangle (`BARWATCH_DEBUG=1`), the only way
 /// to check the layout without screen-recording permission.
 pub fn debug_rects(bar: &Bar) -> String {

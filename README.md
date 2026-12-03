@@ -90,7 +90,8 @@ npm install && npm run tauri build      # needs Rust (rustup) and Xcode command 
 - **Network**: download / upload speed with history, usage today and since launch, interface and addresses, optional public IP, **Wi-Fi** on/off switch, signal quality, noise, link speed, channel and band (the network name needs a one-time Location Services permission: click **Show name**), top network processes.
 - **Battery**: level, state, time left, power draw, charger wattage, maximum capacity, cycles, temperature, top energy users.
 - **Sensors**: grouped temperatures (CPU cores, SSD, battery, power management) with a "show all" list. **Bluetooth** peripheral batteries. **Clocks** for any time zones.
-- **Menu bar widgets** per module: bar graph, line graph, gauge, ring or text only. Choose modules, order and labels. One item per module or a single combined item.
+- **Menu bar widgets** per module: history bars, history line, bar, ring or number only, and a global **Numbers only** switch (also in the right-click menu) for just the percentages. Choose modules, order and labels. One item per module or a single combined item.
+- **Dashboard**: **Simple** view (large number tiles that turn orange or red when high, no graphs) or **Detailed** cards; pick the tiles and cards in Settings › Dashboard.
 
 ### Ping (network monitor)
 
@@ -140,7 +141,7 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 - The lid must stay shut for the delay (0-60 s); opening it cancels. Cancel a countdown from the menu, or skip the next close.
 - Only on battery or only on the adapter, ignore while an external display is connected, notification, dry run, presets (Default, Safe, Desk, Guard, Battery), activity log.
 - Lid events come straight from IOKit (no polling), and the lid and conditions are checked again at the moment of action.
-- Arming asks for the administrator password once per Top Frame run: a small root helper switches sleep off (so the Mac stays on with the lid shut) and runs only the allow-listed actions. Disarming needs no password; sleep comes back when nothing needs it, when Top Frame quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run.
+- The first arm asks for the administrator password once: it installs a small root helper that switches sleep off (so the Mac stays on with the lid shut) and runs only the allow-listed actions. From then on the lid action arms itself every time Top Frame starts, with no password and a notification; disarm it from the menu, or remove the helper to stop that. Disarming needs no password; sleep comes back when nothing needs it, when Top Frame quits or if it crashes. Optional hook script (off by default): runs a script of yours, as you and never as administrator, right before the action, with a 1-30 s limit and ownership/permission checks before every run.
 - Also from Lidkill: **cut power** (`halt -nq`, no disk flush), keep counting when the lid reopens (option), notification sound, **Lid Page** (a website with the countdown and Cancel, locked to that site), **preview countdown**, **lid test** (`barwatch lid test 30`, logs only) and a **diagnostic report** (`barwatch lid report`). Everything stays off until you arm it.
 
 ### Newer extras

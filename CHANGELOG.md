@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.0
+
+- **Menu bar icons no longer vanish**: with Hide on, "hide again when I click elsewhere" also fired on clicks inside another app's menu or popover, so the icon (and its menu) disappeared while you used it. Only clicks on ordinary windows or the desktop count now. A watchdog also checks every 20 s that Top Frame's own icons are on the bar and puts them back if macOS dropped them (after sleep, a display change or a menu bar restart). Changing a widget style or "Numbers only" no longer rebuilds every icon (which briefly showed all hidden icons).
+- **Simple view**: the dashboard's Overview can show just the numbers (CPU, memory, GPU, disk, battery, ping, download, upload, and optionally temperature, Wi-Fi, power, fans, load, uptime) as large tiles that turn orange or red when high, with no rings or graphs. Switch with **Simple / Detailed** at the top, and pick the tiles and the detailed cards in the new **Settings › Dashboard**. The simple view also skips drawing every graph.
+- **Numbers only** for the menu bar is now the first option in Settings › Menu bar and a check item in the right-click menu: just the percentages and values, no graphs, bars or rings.
+- **Keep awake fixed**: with "also with the lid closed" on, every session start asked for the administrator password, and a cancelled dialog left that session sleeping on lid close. Now the password is asked once, when you switch that option on (from Settings, the Tools tab or the menu); a cancelled dialog leaves it off and says so, and sessions never ask. An option that was on without the helper is switched off at launch, because it never worked.
+- **Lid action: password once, then it arms itself**: the first arm installs the power helper (one password). From then on the lid action arms itself every time Top Frame starts, without a password, with a notification saying so; disarm from the menu bar, or remove the helper to stop it. A Top Frame update no longer asks for the password again unless the installed helper cannot run the chosen action.
+- **"Find a menu bar app" list was blank**: its rows reused the dashboard window's class and drew the window background over their own text. Fixed. App lists (launcher picker, hide layout, finder) no longer include macOS background helpers such as loginwindow or coreautha.
+- **Simpler settings**: rarely needed options sit behind **Show advanced settings** at the bottom of the sidebar; Backup is part of About; Ping & DNS is now Network; units moved to Dashboard. Widget style menus only offer the looks a module can draw, with plain names ("Number only", "Number + ring", "History bars"...).
+- **Simpler dashboard**: the Tools tab keeps the everyday controls (keep awake with a lid switch, timer, menu bar icons, charge limit, lid action, power); speed test and traceroute moved to the Network tab, and Flush DNS into its DNS card.
+- **Memory**: the tray process hands heap pages back right after the process list or app icons were read, not only every 5 minutes.
+
 ## 0.9.1
 
 - **Top Frame looked like it never started** when Hide was on (macOS 27): the hiding was switched on before macOS had placed Top Frame's own menu bar items, and macOS then never shows items created under it, its own allow-list notwithstanding. Top Frame now creates its items first and hides two seconds later, and lifts the hiding while it rebuilds its items (adding a module, an extra or the chevron).

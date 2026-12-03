@@ -331,9 +331,9 @@ body.settings-body { background: var(--bg); }
 .achip .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .achip .btn.mini { padding: 0 7px; min-height: 20px; }
 input.find { width: 100%; margin-top: 10px; }
-.list.applist button.app { display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 2px; border-radius: 7px; color: inherit; font: inherit; cursor: pointer; }
-.applist .app:hover, .applist .app:focus-visible { background: rgba(127,127,127,.12); }
-.applist .app .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list.applist button.approw { display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 2px; border-radius: 7px; color: inherit; font: inherit; cursor: pointer; }
+.applist .approw:hover, .applist .approw:focus-visible { background: rgba(127,127,127,.12); }
+.applist .approw .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: rgba(127,127,127,.16); color: var(--fg2); flex: none; }
 .tag.visible { background: rgba(52,199,89,.16); }
 .tag.always { background: rgba(255,69,58,.14); }
@@ -345,3 +345,24 @@ input.find { width: 100%; margin-top: 10px; }
 .ub i { width: 100%; max-width: 26px; border-radius: 6px 6px 3px 3px; background: linear-gradient(to top, var(--net-a), var(--net-b)); transition: height .4s; }
 .ub span { font-size: 10.5px; color: var(--fg2); }
 .ub:last-child span { color: var(--fg); font-weight: 600; }
+
+/* ---------- simple view: just the numbers ---------- */
+.viewbar { display: flex; align-items: center; gap: 8px; margin-bottom: -2px; }
+.viewbar .grow { flex: 1; }
+.viewbar .link { padding: 0 4px; }
+.vseg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 99px; background: var(--well); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .10), inset 0 0 0 .5px var(--edge); }
+.vseg button { border: 0; padding: 4px 13px; border-radius: 99px; background: none; font-size: 12px; font-weight: 600; color: var(--fg2); }
+.vseg button.on { color: var(--fg); background: var(--lens); box-shadow: var(--rim), 0 2px 6px rgba(0, 0, 0, .12); }
+.tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.tile { min-width: 0; padding: 12px 14px 11px; border-radius: 18px; background: var(--glass); box-shadow: var(--rim), var(--lift); }
+.tile small { display: block; font-size: 10.5px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; color: var(--fg2); }
+.tile b { display: block; margin-top: 2px; font-size: 27px; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile span { display: block; min-height: 15px; font-size: 11.5px; color: var(--fg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile.warn b { color: var(--warn); }
+.tile.bad b { color: var(--bad); }
+#p-ov.simple > .card, #p-ov:not(.simple) > .tiles { display: none; }
+.card.off { display: none; }
+
+/* ---------- settings: advanced switch ---------- */
+.content:not(.adv-on) .adv { display: none; }
+.advsw { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding: 10px 8px 2px; font-size: 12px; color: var(--fg2); cursor: pointer; }

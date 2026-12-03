@@ -75,6 +75,12 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Apps worth listing for the menu bar: Apple's background helpers (loginwindow, coreautha,
+/// WebKit's processes...) only add noise; Apple's own menu extras are the system items.
+pub fn listed(id: &str, regular: bool) -> bool {
+    regular || !id.starts_with("com.apple.")
+}
+
 pub fn parse_major(version: &str) -> u32 {
     version.split('.').next().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
@@ -253,7 +259,8 @@ mod imp {
             }
             let (Some(id), Some(name)) = (app.bundleIdentifier(), app.localizedName()) else { continue };
             let id = id.to_string();
-            if id == OWN_ID || id == SYSTEM_UI_SERVER || out.iter().any(|a| a.id == id) {
+            let regular = app.activationPolicy() == NSApplicationActivationPolicy::Regular;
+            if id == OWN_ID || id == SYSTEM_UI_SERVER || !listed(&id, regular) || out.iter().any(|a| a.id == id) {
                 continue;
             }
             let icon = icons
@@ -302,6 +309,13 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn apple_helpers_are_not_listed() {
+        assert!(!listed("com.apple.loginwindow", false));
+        assert!(listed("com.apple.Safari", true));
+        assert!(listed("com.anthropic.claudefordesktop", false));
     }
 
     #[test]
