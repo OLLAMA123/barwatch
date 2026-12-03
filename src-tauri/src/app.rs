@@ -1711,11 +1711,7 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     if ping_changed {
         restart_ping(st, &new);
     }
-    if old.bar != new.bar
-        || old.bar_mode != new.bar_mode
-        || old.hide.enabled != new.hide.enabled
-        || old.hide.chevron != new.hide.chevron
-    {
+    if old.bar != new.bar || old.bar_mode != new.bar_mode || old.hide.enabled != new.hide.enabled || old.hide.chevron != new.hide.chevron {
         rebuild_bar(app);
     }
     if old.hide != new.hide && hide::supported() {
