@@ -476,6 +476,16 @@ pub fn helper_current() -> bool {
     std::fs::read_to_string(helper_script()).is_ok_and(|s| s == HELPER)
 }
 
+/// Whether the installed helper can run `action`. Only a helper that cannot is replaced, so the
+/// password is asked once, not again after every Top Frame update that touches the script.
+pub fn helper_supports(action: &str) -> bool {
+    std::fs::read_to_string(helper_script()).is_ok_and(|s| script_supports(&s, action))
+}
+
+fn script_supports(script: &str, action: &str) -> bool {
+    script.contains(&format!(" {action}) "))
+}
+
 /// Sends one command line to the helper; `false` when it is not listening.
 pub fn helper_send(cmd: &str) -> bool {
     helper_send_to(&helper_fifo(), cmd)
@@ -676,6 +686,14 @@ pub fn power_now(action: &str) -> Result<&'static str, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn helper_script_runs_every_lid_action() {
+        for a in crate::settings::LID_ACTIONS {
+            assert!(super::script_supports(super::HELPER, a), "{a}");
+        }
+        assert!(!super::script_supports(super::HELPER, "hard-reset"));
+    }
+
     use super::*;
 
     #[test]

@@ -51,6 +51,8 @@ struct MenuParts {
     /// Rows (cpu, mem, disk, net, battery, ping) with their last text.
     rows: Mutex<Vec<(MenuItem<Wry>, String)>>,
     pause: CheckMenuItem<Wry>,
+    /// Menu bar shows just the numbers (no graphs).
+    numbers: CheckMenuItem<Wry>,
     hide: Option<CheckMenuItem<Wry>>,
     awake: CheckMenuItem<Wry>,
     /// Last label of `awake`, so the countdown only touches the menu when it changes.
@@ -321,6 +323,12 @@ fn sync_nosleep(app: &AppHandle) {
     if tools::helper_installed() {
         return; // installed but restarting: launchd brings it back, the next tick retries
     }
+    if !lock(&st.lid).armed {
+        // Keep-awake asks for the helper when its lid option is switched on (`set_awake_lid`),
+        // never in the middle of starting a session.
+        lock(&st.awake_rt).lid_refused = true;
+        return;
+    }
     st.helper_starting.store(true, Relaxed);
     let a = app.clone();
     thread::spawn(move || {
@@ -335,6 +343,7 @@ fn sync_nosleep(app: &AppHandle) {
             alerts::notify("Sleep was not changed", &format!("Closing the lid sleeps the Mac as usual ({e})."));
         } else {
             lid_log(&st, "power helper installed: no more password prompts");
+            lid_remember(&st);
         }
         *lock(&st.nosleep) = None;
         st.helper_starting.store(false, Relaxed);
@@ -352,19 +361,50 @@ fn lid_save_armed(st: &AppState, on: bool) {
     }
 }
 
-fn awake_lid_toggle(app: &AppHandle) {
+/// Switches "keep awake with the lid closed" (or its AI-agent twin) on or off. Turning it on
+/// installs the power helper first when it is missing: one password dialog, right then, instead of
+/// one at every session. Blocking (waits for the dialog); never call it on the main thread.
+fn set_awake_lid(app: &AppHandle, agents: bool, on: bool) -> Result<bool, String> {
     let st = app.state::<AppState>();
-    let on = {
+    if on && !tools::helper_installed() {
+        if st.helper_starting.swap(true, Relaxed) {
+            return Err("the power helper is being installed; try again in a moment".into());
+        }
+        let res = tools::helper_install();
+        st.helper_starting.store(false, Relaxed);
+        res?;
+        *lock(&st.nosleep) = None;
+    }
+    {
         let mut g = lock(&st.cfg);
         let c = Arc::make_mut(&mut g);
-        c.awake.lid = !c.awake.lid;
+        if agents {
+            c.awake.agent_lid = on;
+        } else {
+            c.awake.lid = on;
+        }
         let _ = c.save(&st.cfg_path);
-        c.awake.lid
-    };
-    if let Some(m) = st.menu.get() {
+    }
+    lock(&st.awake_rt).lid_refused = false;
+    if let Some(m) = st.menu.get().filter(|_| !agents) {
         let _ = m.awake_lid.set_checked(on);
     }
     sync_nosleep(app);
+    Ok(on)
+}
+
+fn awake_lid_toggle(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let on = !lock(&st.cfg).awake.lid;
+    if let Some(m) = st.menu.get() {
+        let _ = m.awake_lid.set_checked(lock(&st.cfg).awake.lid); // a click flips the check; the setting decides
+    }
+    let a = app.clone();
+    thread::spawn(move || {
+        if let Err(e) = set_awake_lid(&a, false, on) {
+            alerts::notify("Keep awake with the lid closed stays off", &format!("It needs your password once ({e})."));
+        }
+    });
 }
 
 // ------------------------------------------------------------------ lid action (Lidkill)
@@ -693,8 +733,10 @@ fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
     }
     let a = app.clone();
     lid::watch(move |closed| lid_event(&a, closed));
-    // An older helper lacks newer actions: install this version's (one password prompt).
-    if tools::helper_installed() && !tools::helper_current() && !st.helper_starting.swap(true, Relaxed) {
+    // A helper too old for the chosen action is replaced (one password prompt); any other keeps
+    // working, so the password is only ever asked the first time.
+    let action = lock(&st.cfg).lid.action.clone();
+    if tools::helper_installed() && !tools::helper_supports(&action) && !st.helper_starting.swap(true, Relaxed) {
         let a = app.clone();
         thread::spawn(move || {
             let st = a.state::<AppState>();
@@ -717,7 +759,7 @@ fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
     }
     // Armed until stopped survives restarts; a timed arm does not.
     lid_save_armed(&st, secs.is_none());
-    let action = lock(&st.cfg).lid.action.clone();
+    lid_remember(&st);
     lid_log(
         &st,
         match secs {
@@ -729,6 +771,18 @@ fn lid_arm(app: &AppHandle, secs: Option<u64>) -> Result<(), String> {
     sync_nosleep(app);
     st.wake();
     Ok(())
+}
+
+/// Marks that the lid action was armed with the power helper in place: from then on it arms
+/// itself at every launch, with no password (the helper needs none).
+fn lid_auto_file(st: &AppState) -> std::path::PathBuf {
+    st.data_dir.join("lid-auto-arm")
+}
+
+fn lid_remember(st: &AppState) {
+    if lock(&st.lid).armed && tools::helper_installed() {
+        let _ = std::fs::write(lid_auto_file(st), "");
+    }
 }
 
 fn lid_disarm(app: &AppHandle, why: &str) {
@@ -785,6 +839,8 @@ struct LidView {
     pending_left: Option<u64>,
     skip_next: bool,
     action: &'static str,
+    /// Arms itself at every launch (armed once with the helper in place).
+    auto_arm: bool,
     log: Vec<String>,
 }
 
@@ -799,6 +855,7 @@ fn lid_view(st: &AppState) -> LidView {
         pending_left: rt.pending.map(secs_until),
         skip_next: rt.skip_next,
         action,
+        auto_arm: tools::helper_installed() && lid_auto_file(st).exists(),
         log: rt.log.iter().rev().cloned().collect(),
     }
 }
@@ -1056,7 +1113,7 @@ fn spawn_sampler(app: AppHandle) {
             let st = a.state::<AppState>();
             let mut sampler = stats::Sampler::new(&st.data_dir.join("usage.json"));
             let debug = std::env::var_os("BARWATCH_DEBUG").is_some();
-            let (mut n, mut prev_captive, mut trimmed) = (0u32, String::new(), Instant::now());
+            let (mut n, mut prev_captive, mut trimmed, mut watched) = (0u32, String::new(), Instant::now(), Instant::now());
             loop {
                 n += 1;
                 if debug && n % 5 == 3 {
@@ -1113,6 +1170,10 @@ fn spawn_sampler(app: AppHandle) {
                     let awake = awake_on(&st).then(|| awake_left(&st));
                     let ctx = bar::Ctx { timer, hide_open: hide::mode() != hide::Mode::Hidden, clock: bar::clock(&cfg), awake };
                     refresh(&a, &st, &cfg, snap, view, ctx);
+                }
+                if watched.elapsed() >= Duration::from_secs(20) {
+                    watched = Instant::now();
+                    watch_icons(&a);
                 }
                 // Long-running processes slowly collect freed-but-kept heap pages; hand them back.
                 if trimmed.elapsed() >= Duration::from_secs(300) {
@@ -1197,6 +1258,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     let open = MenuItem::with_id(app, "open", "Open Dashboard", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let pause = CheckMenuItem::with_id(app, "pause", "Pause monitoring", true, cfg.paused, None::<&str>)?;
+    let numbers = CheckMenuItem::with_id(app, "numbers", "Numbers only (no graphs)", true, cfg.bar_text_only, None::<&str>)?;
     let awake = CheckMenuItem::with_id(app, "awake", "Keep Mac awake", true, false, None::<&str>)?;
     let awake_for = Submenu::with_items(
         app,
@@ -1258,7 +1320,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
 
     let mut items: Vec<&dyn IsMenuItem<Wry>> = vec![&head, &s1];
     items.extend(rows.iter().map(|(r, _)| r as &dyn IsMenuItem<Wry>));
-    items.extend([&s2 as &dyn IsMenuItem<Wry>, &open, &settings]);
+    items.extend([&s2 as &dyn IsMenuItem<Wry>, &open, &settings, &numbers]);
     if let Some((h, r)) = &hide_items {
         items.extend([h as &dyn IsMenuItem<Wry>, r]);
     }
@@ -1268,6 +1330,7 @@ fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
         menu,
         rows: Mutex::new(rows),
         pause,
+        numbers,
         hide: hide_items.map(|(h, _)| h),
         awake,
         awake_text: Mutex::default(),
@@ -1303,6 +1366,19 @@ fn on_menu(app: &AppHandle, id: &str) {
         "settings" => ui::open(app, "settings", None),
         "pause" => {
             toggle_pause(app);
+        }
+        "numbers" => {
+            let on = {
+                let mut g = lock(&st.cfg);
+                let c = Arc::make_mut(&mut g);
+                c.bar_text_only = !c.bar_text_only;
+                let _ = c.save(&st.cfg_path);
+                c.bar_text_only
+            };
+            if let Some(m) = st.menu.get() {
+                let _ = m.numbers.set_checked(on);
+            }
+            st.wake();
         }
         "hide" => hide_toggle(app),
         "reveal_all" => hide_reveal_all(app),
@@ -1391,6 +1467,28 @@ fn hide_after_placed(app: &AppHandle, mode: hide::Mode) {
         tokio::time::sleep(Duration::from_secs(2)).await;
         if hide::mode() == hide::Mode::All {
             hide_post(&a, mode);
+        }
+    });
+}
+
+/// Puts Top Frame's icons back if macOS dropped them while icons are hidden (after sleep, a
+/// display change or a menu bar restart): seen twice in a row, rebuild once, at most every 10 min.
+fn watch_icons(app: &AppHandle) {
+    static STRIKES: AtomicU64 = AtomicU64::new(0);
+    static LAST_FIX: AtomicU64 = AtomicU64::new(0);
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let st = a.state::<AppState>();
+        if !hide::is_active() || !bar::unplaced(&lock(&st.bar)) {
+            STRIKES.store(0, Relaxed);
+            return;
+        }
+        let now = history::unix_now();
+        if STRIKES.fetch_add(1, Relaxed) >= 1 && now.saturating_sub(LAST_FIX.load(Relaxed)) >= 600 {
+            STRIKES.store(0, Relaxed);
+            LAST_FIX.store(now, Relaxed);
+            debug("menu bar items were not placed: rebuilding them");
+            rebuild_bar(&a);
         }
     });
 }
@@ -1509,7 +1607,11 @@ fn on_mouse(app: &AppHandle, ev: mouse::Event) {
         mouse::Event::Left => {
             st.hover_gen.fetch_add(1, Relaxed);
         }
-        mouse::Event::ClickAway if cfg.click_away && hide::mode() != hide::Mode::Hidden => hide_to(app, hide::Mode::Hidden),
+        mouse::Event::ClickAway(x, y) if cfg.click_away && hide::mode() != hide::Mode::Hidden => {
+            if mouse::plain_click((x, y), &mouse::windows()) {
+                hide_to(app, hide::Mode::Hidden);
+            }
+        }
         mouse::Event::MiddleClick if cfg.middle_click => hide_toggle(app),
         mouse::Event::BarClick(x, y) if cfg.empty_click => {
             let a = app.clone();
@@ -1589,6 +1691,12 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     new.sanitize();
     // Arming is runtime state: a settings page opened earlier must not overwrite it.
     new.lid.armed = lock(&st.cfg).lid.armed;
+    // The lid-closed keep-awake options only switch on through `awake_lid_set` (it installs the helper).
+    if !tools::helper_installed() {
+        let c = lock(&st.cfg);
+        new.awake.lid &= c.awake.lid;
+        new.awake.agent_lid &= c.awake.agent_lid;
+    }
     new.save(&st.cfg_path).map_err(|e| e.to_string())?;
     let old = std::mem::replace(&mut *lock(&st.cfg), Arc::new(new.clone()));
     let ping_changed = old.ping_hosts != new.ping_hosts
@@ -1607,8 +1715,6 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
         || old.bar_mode != new.bar_mode
         || old.hide.enabled != new.hide.enabled
         || old.hide.chevron != new.hide.chevron
-        || old.widgets != new.widgets
-        || old.bar_text_only != new.bar_text_only
     {
         rebuild_bar(app);
     }
@@ -1647,6 +1753,7 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
     }
     if let Some(m) = st.menu.get() {
         let _ = m.pause.set_checked(new.paused);
+        let _ = m.numbers.set_checked(new.bar_text_only);
         let _ = m.awake_lid.set_checked(new.awake.lid);
     }
     sync_lid_menu(st, false);
@@ -1925,6 +2032,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         "procs" => to_json(lock(&st.procs).get_or_insert_with(stats::Procs::new).top(6)),
         "procs_stop" => {
             *lock(&st.procs) = None;
+            st.trim_in.store(2, Relaxed);
             st.trim_in.store(3, Relaxed);
             Ok(Value::Null)
         }
@@ -2008,7 +2116,11 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             Box::pin(dispatch(app, "hide_mode", json!({ "mode": mode }))).await
         }
         // Icons are drawn with AppKit, so on the main thread.
-        "running_apps" => to_json(on_main(app, || hide::running_apps(true)).await.ok_or("timed out reading the running apps")?),
+        "running_apps" => {
+            let apps = on_main(app, || hide::running_apps(true)).await.ok_or("timed out reading the running apps")?;
+            st.trim_in.store(2, Relaxed); // the icons are big, short-lived allocations
+            to_json(apps)
+        }
         // Restarts the system's own menu bar items so a new icon spacing shows at once.
         "menubar_restart" => {
             blocking(|| std::process::Command::new("/usr/bin/killall").args(["ControlCenter", "SystemUIServer"]).status())
@@ -2101,6 +2213,7 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         }
         "lid_helper_remove" => {
             lid_disarm(app, "the power helper was removed");
+            let _ = std::fs::remove_file(lid_auto_file(&st));
             blocking(tools::helper_uninstall).await??;
             lid_log(&st, "power helper removed");
             *lock(&st.nosleep) = None;
@@ -2114,6 +2227,11 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             let msg = blocking(move || tools::run_hook(&path, &action, secs, true)).await??;
             lid_log(&st, format!("hook test {msg}"));
             to_json(format!("The script {msg}."))
+        }
+        "awake_lid_set" => {
+            let (on, agents) = (bool_arg(&args, "on")?, args.get("agents").and_then(Value::as_bool).unwrap_or(false));
+            let a = app.clone();
+            to_json(blocking(move || set_awake_lid(&a, agents, on)).await??)
         }
         "awake_set" => {
             awake_set(app, bool_arg(&args, "on")?);
@@ -2151,7 +2269,10 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         // macOS 26+ asks you to allow each app's menu bar items in System Settings.
         "open_menubar_settings" => open_with_system("x-apple.systempreferences:com.apple.ControlCenter-Settings.extension"),
         "open_settings" => {
-            ui::open(app, "settings", None);
+            match args.get("section").and_then(Value::as_str).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase())) {
+                Some(section) => ui::open_section(app, section),
+                None => ui::open(app, "settings", None),
+            }
             Ok(Value::Null)
         }
         "cli" => cli_action(app, str_arg(&args, "action")?, args.get("arg").and_then(Value::as_str).unwrap_or("")).await,
@@ -2186,7 +2307,13 @@ pub fn run() {
             let data_dir = handle.path().app_config_dir()?;
             let cfg_path = data_dir.join("settings.json");
             let first_run = !cfg_path.exists();
-            let cfg = Settings::load(&cfg_path);
+            let mut cfg = Settings::load(&cfg_path);
+            // Switched on before the helper existed (or its password dialog was cancelled): it
+            // never worked, so show it as off; switching it on again installs the helper.
+            if (cfg.awake.lid || cfg.awake.agent_lid) && !tools::helper_installed() {
+                (cfg.awake.lid, cfg.awake.agent_lid) = (false, false);
+                let _ = cfg.save(&cfg_path);
+            }
             let shared = Arc::new(Mutex::new(ping::Shared::default()));
             let tasks = ping::start(&shared, &cfg);
             app.manage(AppState {
@@ -2286,9 +2413,16 @@ pub fn run() {
                 let _ = cfg.save(&st.cfg_path);
                 ui::welcome(&handle);
             }
-            if cfg.lid.armed || cfg.lid.arm_at_launch {
-                if let Err(e) = lid_arm(&handle, None) {
-                    eprintln!("barwatch: lid action: {e}");
+            // Once armed with the helper in place, it arms itself at every launch (no password).
+            let auto = tools::helper_installed() && lid_auto_file(&st).exists();
+            if cfg.lid.armed || cfg.lid.arm_at_launch || auto {
+                match lid_arm(&handle, None) {
+                    Ok(()) if !cfg.lid.armed => alerts::notify(
+                        "Lid action armed",
+                        &format!("Closing the lid will {}. Disarm it from the menu bar.", lid_action_name(&cfg.lid.action)),
+                    ),
+                    Ok(()) => {}
+                    Err(e) => eprintln!("barwatch: lid action: {e}"),
                 }
             }
             if cfg.awake.start_at_launch {

@@ -32,11 +32,19 @@ pub fn in_bar(p: (f64, f64), z: &Zone) -> bool {
 pub enum Event {
     Entered,
     Left,
-    ClickAway,
+    /// Click below the menu bar, in Quartz coordinates (origin top left of the main display).
+    ClickAway(f64, f64),
     /// Middle button pressed in the menu bar.
     MiddleClick,
     /// Left click in the menu bar, in Quartz coordinates (origin top left of the main display).
     BarClick(f64, f64),
+}
+
+/// Whether a click at Quartz point `p` landed on an ordinary window or the desktop. Clicks in a
+/// menu, a menu bar app's popover or panel (any raised window level) are not "clicking away":
+/// hiding then would pull the icon out from under the menu you are using.
+pub fn plain_click(p: (f64, f64), windows: &[(i64, [f64; 4])]) -> bool {
+    windows.iter().find(|(_, [x, y, w, h])| p.0 >= *x && p.0 <= x + w && p.1 >= *y && p.1 <= y + h).is_none_or(|(l, _)| *l == 0)
 }
 
 /// Whether a menu bar click at Quartz point `p` hit empty space: no status item under it, and
@@ -154,7 +162,8 @@ mod imp {
                     on_event(Event::BarClick(p.0, main_h - p.1));
                 }
             } else if kind != NSEventType::OtherMouseDown && zs.iter().any(|z| below_bar(p, z)) {
-                on_event(Event::ClickAway);
+                let main_h = zs.iter().find(|z| z.x == 0.0 && z.y == 0.0).map_or(0.0, |z| z.h);
+                on_event(Event::ClickAway(p.0, main_h - p.1));
             }
         });
         let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
@@ -211,6 +220,15 @@ mod tests {
         assert!(!empty_space((910.0, 10.0), &[item]), "on a status item");
         assert!(!empty_space((700.0, 10.0), &[item, (101, [0.0, 24.0, 200.0, 300.0])]), "a menu opened");
         assert!(in_bar((500.0, 790.0), &Z) && !in_bar((500.0, 700.0), &Z));
+    }
+
+    #[test]
+    fn only_clicks_on_plain_windows_hide_again() {
+        let popover = (101, [800.0, 24.0, 300.0, 400.0]);
+        let doc = (0, [0.0, 24.0, 1000.0, 700.0]);
+        assert!(!plain_click((900.0, 100.0), &[popover, doc]), "inside a menu bar app's popover");
+        assert!(plain_click((100.0, 100.0), &[popover, doc]), "on a document window");
+        assert!(plain_click((100.0, 100.0), &[]), "on the desktop");
     }
 
     #[test]
