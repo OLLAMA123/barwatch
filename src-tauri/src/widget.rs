@@ -8,8 +8,8 @@
 use objc2::{rc::Retained, runtime::AnyObject, AnyThread};
 use objc2_app_kit::{
     NSBezierPath, NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSKernAttributeName, NSLineCapStyle,
-    NSLineJoinStyle, NSStringDrawing,
+    NSFontWeightMedium, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSKernAttributeName,
+    NSLineCapStyle, NSLineJoinStyle, NSStringDrawing,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
@@ -447,6 +447,48 @@ pub fn compose(parts: &[Part]) -> Img {
     })
 }
 
+/// The template image for `img`, built straight from its pixels.
+/// Handing tray-icon an RGBA image PNG-encodes and decodes it on every update, about 1 ms each.
+pub fn to_nsimage(img: &Img) -> Option<Retained<NSImage>> {
+    let (w, h) = (img.w as usize, img.h as usize);
+    if img.rgba.len() != w * h * 4 {
+        return None;
+    }
+    // SAFETY: standard RGBA bitmap rep that owns its buffer.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w as isize,
+            h as isize,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let stride = rep.bytesPerRow() as usize;
+    // SAFETY: `bitmapData` points at `stride * h` writable bytes owned by `rep`; each row copy
+    // stays inside its row (`w * 4 <= stride`). The ink is black, so straight and premultiplied
+    // alpha are the same pixels.
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(rep.bitmapData(), stride * h);
+        for (y, row) in img.rgba.chunks_exact(w * 4).enumerate() {
+            dst[y * stride..y * stride + w * 4].copy_from_slice(row);
+        }
+    }
+    // Same size as tray-icon's path gave it (pixels as points, capped at the 22 pt bar height),
+    // so the menu bar looks exactly as before.
+    let k = (22.0 / h as f64).min(1.0);
+    let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w as f64 * k, h as f64 * k));
+    image.addRepresentation(&rep);
+    image.setTemplate(true);
+    Some(image)
+}
+
 fn render(w: usize, draw: impl FnOnce(&NSGraphicsContext)) -> Img {
     let h = H as usize;
     // SAFETY: standard RGBA bitmap; the buffer is owned by the rep and zeroed before drawing.
@@ -498,6 +540,15 @@ mod tests {
 
     fn mini(value: &str) -> Part {
         Part::Mini { label: "CPU".into(), value: value.into(), reserve: "99%" }
+    }
+
+    #[test]
+    fn native_image_keeps_size_and_is_a_template() {
+        let img = compose(&[mini("42%")]);
+        let ns = to_nsimage(&img).expect("image");
+        assert!(ns.isTemplate());
+        assert_eq!(ns.size().height, 22.0);
+        assert!((ns.size().width - img.w as f64 * 22.0 / img.h as f64).abs() < 1e-9);
     }
 
     #[test]

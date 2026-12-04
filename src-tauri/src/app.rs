@@ -1139,6 +1139,7 @@ fn spawn_sampler(app: AppHandle) {
                         detail: ui,
                         net_apps: cfg.net_apps,
                         sensors: has("power") || has("fan"),
+                        disk: has("disk") || cfg.alerts.enabled && cfg.alerts.disk_free_pct > 0,
                     };
                     // Drains whatever the system frameworks autorelease on this run-loop-less thread.
                     let snap = objc2::rc::autoreleasepool(|_| sampler.tick(&want));

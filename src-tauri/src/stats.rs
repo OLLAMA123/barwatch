@@ -178,6 +178,9 @@ pub struct Want {
     pub net_apps: bool,
     /// Fans, power and clocks for a menu bar item (the dashboard reads them anyway).
     pub sensors: bool,
+    /// Disk space for the Disk module or the free-space alert. Reading it asks macOS's
+    /// purgeable-space service (CacheDelete), so it is skipped when nothing shows it.
+    pub disk: bool,
 }
 
 pub struct Sampler {
@@ -331,18 +334,23 @@ impl Sampler {
         self.last = Instant::now();
         self.n += 1;
 
-        self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.nets.refresh(true);
 
-        // CPU split from the Mach tick counters (sysinfo only gives the busy total).
+        // CPU from the Mach tick counters (total, user / system / idle, per core). sysinfo reads
+        // the same counters again, so it only runs when they are not available yet.
+        let mut from_ticks = false;
         if let Some(cur) = mach::cpu_ticks() {
             if let Some(prev) = &self.ticks {
                 if prev.len() == cur.len() {
                     self.load = mach::load_between(prev, &cur);
+                    from_ticks = true;
                 }
             }
             self.ticks = Some(cur);
+        }
+        if !from_ticks {
+            self.sys.refresh_cpu_usage();
         }
 
         let (mut down, mut up) = (0u64, 0u64);
@@ -360,9 +368,10 @@ impl Sampler {
             // Every 5 s while traffic flows, else once a minute: connection counters are
             // cumulative, so a later reading still attributes the bytes, and an idle Mac spawns
             // almost nothing.
+            let busy_every = if want.detail { 5 } else { 15 };
             let due = self.net_apps_at.is_none_or(|t| {
                 let s = t.elapsed().as_secs();
-                s >= 60 || s >= 5 && self.net_apps_bytes >= 256 << 10
+                s >= 60 || s >= busy_every && self.net_apps_bytes >= 256 << 10
             });
             if want.net_apps && due {
                 (self.net_apps_at, self.net_apps_bytes) = (Some(Instant::now()), 0);
@@ -379,7 +388,8 @@ impl Sampler {
         }
         let (down, up) = (down as f64 / dt, up as f64 / dt);
 
-        if want.detail || self.n % 15 == 1 {
+        // Every 30 s when shown, every 5 min otherwise (the menu's disk row).
+        if want.detail || want.disk && self.n % 15 == 1 || self.n % 150 == 1 {
             self.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage().with_io_usage());
             self.vols = volumes(&self.disks);
             let data = self
@@ -411,7 +421,7 @@ impl Sampler {
             self.gpus = None;
         }
 
-        let cpu = self.sys.global_cpu_usage();
+        let cpu = if from_ticks { (100.0 - self.load.idle).clamp(0.0, 100.0) } else { self.sys.global_cpu_usage() };
         let mem = mach::memory();
         let mem_total = self.sys.total_memory();
         // Activity Monitor's "Memory Used" when the Mach numbers are available.
@@ -663,7 +673,8 @@ mod tests {
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let want = Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false, sensors: false };
+        let want =
+            Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false, sensors: false, disk: false };
         s.tick(&want);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let snap = s.tick(&want);
