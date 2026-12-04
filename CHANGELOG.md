@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.11.0
+
+- **About 40% less CPU in the menu bar** (measured on an M3 Max, macOS 27.2: 0.93 s instead of 1.53 s of CPU per 2 minutes, 19 MB):
+  - Menu bar pictures go straight onto their items instead of through tray-icon, which PNG-encoded and decoded every update: 0.5 ms per redraw instead of 0.65-1.6 ms, same size and look.
+  - Disk space is read every 30 s only when the Disk module or the free-space alert needs it (every 5 min otherwise, for the menu). Each read asked macOS's purgeable-space service, which also woke the system's cache daemon.
+  - CPU usage comes from one read of the processor counters per tick, not two.
+  - Per-app data usage samples `nettop` every 15 s while the dashboard is closed (5 s while open).
+- **Tiles open their details**: click a tile in the simple view for its card (ping opens the Network tab). A menu bar click in the simple view highlights the tile.
+- **Compact tiles**: three per row (Settings › Dashboard › Tile size).
+- **Copy**: one click copies the simple view's numbers as a line of text.
+- **Keep awake and the timer take any length or a clock time**: type `45` or `18:30` (or `6:30 pm`); a time that has passed means tomorrow.
+
 ## 0.10.0
 
 - **Menu bar icons no longer vanish**: with Hide on, "hide again when I click elsewhere" also fired on clicks inside another app's menu or popover, so the icon (and its menu) disappeared while you used it. Only clicks on ordinary windows or the desktop count now. A watchdog also checks every 20 s that Top Frame's own icons are on the bar and puts them back if macOS dropped them (after sleep, a display change or a menu bar restart). Changing a widget style or "Numbers only" no longer rebuilds every icon (which briefly showed all hidden icons).

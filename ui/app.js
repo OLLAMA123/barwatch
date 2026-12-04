@@ -46,6 +46,25 @@
   const mmss = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   const dur = (s) => (s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`);
   const clean = (n) => String(n).replace(/\.app$/i, "");
+  /** "45" → 45 minutes; "18:30" or "6:30 pm" → minutes until that time (tomorrow if it has passed). 1-1440, else null. */
+  function minutesFrom(text, now = new Date()) {
+    const t = String(text).trim().toLowerCase();
+    let m = null;
+    if (/^\d{1,4}$/.test(t)) m = Number(t);
+    else {
+      const c = t.match(/^(\d{1,2})[:.](\d{2})\s*(am|pm)?$/);
+      if (c) {
+        let h = Number(c[1]); const min = Number(c[2]);
+        if (c[3]) { if (h < 1 || h > 12) return null; h = (h % 12) + (c[3] === "pm" ? 12 : 0); }
+        if (h > 23 || min > 59) return null;
+        const at = new Date(now); at.setHours(h, min, 0, 0);
+        if (at <= now) at.setDate(at.getDate() + 1);
+        m = Math.round((at - now) / 60000);
+      }
+    }
+    return m != null && m >= 1 && m <= 1440 ? m : null;
+  }
+  window.__minutesFrom = minutesFrom; // for the UI self-test
   const set = (node, t) => { if (node && node.textContent !== t) node.textContent = t; };
   /** Rebuilds `node`'s children only when `key` changed: no DOM churn on quiet ticks. */
   const swap = (node, key, build) => { if (node.dataset.k !== key) { node.dataset.k = key; node.replaceChildren(...build()); } };
@@ -265,7 +284,10 @@
     const vbtn = (v, label) => { const b = el("button", "", label); b.dataset.v = v; b.addEventListener("click", () => { setPref("view", v); if (lastDash) render(lastDash); }); return b; };
     ov.vseg = wrapEl("vseg", vbtn("simple", "Simple"), vbtn("detailed", "Detailed"));
     const cust = el("button", "link", "Customize"); cust.addEventListener("click", () => call("open_settings", { section: "dashboard" }));
-    ov.view.append(ov.vseg, el("span", "grow"), cust);
+    // Copy the numbers as one line, e.g. for a chat or a bug report.
+    const copy = el("button", "link", "Copy"); copy.title = "Copy these numbers as text";
+    copy.addEventListener("click", async () => { if (!lastDash) return; toast((await copyText(tileText(lastDash))) ? "Copied" : "Could not copy"); });
+    ov.view.append(ov.vseg, el("span", "grow"), copy, cust);
     ov.tiles = el("section", "tiles");
     p.append(ov.view, ov.tiles, ov.cpu, ov.mem, ov.net, ov.wifi, ov.disk, ov.batt, ov.gpu, ov.sens, ov.pwr, ov.bt, ov.clk);
   }
@@ -284,11 +306,25 @@
     return simple;
   }
 
+  const tileRows = (d) => { const want = pref("tiles", TILE_DEFAULT).split(","); return TILES.filter(([id]) => want.includes(id)).map(([id, label, f]) => [id, label, f(d.snap, d)]).filter((r) => r[2]); };
+  const tileText = (d) => tileRows(d).map(([, label, [big]]) => `${label} ${big}`).join(" · ");
+  // A tile opens the card (or tab) with the details.
+  const TILE_CARD = { down: "net", up: "net", load: "cpu", uptime: "cpu", fan: "power" };
+  function openTile(id) {
+    if (id === "ping") { selectTab("net"); return; }
+    setPref("view", "detailed");
+    if (lastDash) render(lastDash);
+    focusModule(TILE_CARD[id] || id);
+  }
+
   function updateTiles(d) {
-    const want = pref("tiles", TILE_DEFAULT).split(","), s = d.snap;
-    const rows = TILES.filter(([id]) => want.includes(id)).map(([id, label, f]) => [id, label, f(s, d)]).filter((r) => r[2]);
+    const rows = tileRows(d);
+    ov.tiles.classList.toggle("compact", pref("tilesize", "") === "compact");
     swap(ov.tiles, rows.map((r) => r[0]).join() || "-", () => rows.length
-      ? rows.map(([id, label]) => { const t = tpl(`<div class="tile"><small></small><b></b><span></span></div>`); t.dataset.id = id; t.firstChild.textContent = label; return t; })
+      ? rows.map(([id, label]) => {
+        const t = tpl(`<button class="tile"><small></small><b></b><span></span></button>`); t.dataset.id = id; t.firstChild.textContent = label;
+        t.title = id === "ping" ? "Open the Network tab" : "Show the details"; t.addEventListener("click", () => openTile(id)); return t;
+      })
       : [el("div", "sub", "No tiles picked. Use Customize to choose them.")]);
     rows.forEach(([, , [big, small, lv]], i) => {
       const t = ov.tiles.children[i]; set(t.children[1], big); set(t.children[2], small || "");
@@ -306,6 +342,11 @@
     }
     const tab = { ping: "net", timer: "tools" }[m];
     if (tab) { selectTab(tab, true); return; }
+    if (pref("view", "detailed") === "simple") {
+      const t = $(`#p-ov .tile[data-id=${m === "net" ? "down" : m}]`);
+      if (t) { t.classList.add("flash"); setTimeout(() => t.classList.remove("flash"), 1300); }
+      return;
+    }
     const c = $(`#p-ov [data-m~=${m}]`);
     if (!c || c.hidden) return;
     c.scrollIntoView({ block: "start" });
@@ -707,12 +748,18 @@
 
     const awake = card("Keep awake", "power", "--disk-a", "--disk-b", ""), aRow = el("div", "pill");
     tools.awakeCv = awake.cv; tools.awakeInfo = el("div", "sub"); tools.awakeAgents = el("div", "list");
-    [[30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [0, "Until I stop it"]].forEach(([m, l]) => aRow.append(btn(l, async () => { const r = await call("awake_start", { minutes: m }); toast(ok(r) ? "Keeping your Mac awake" : errText(r)); })));
+    [[30, "30 min"], [60, "1 h"], [120, "2 h"], [240, "4 h"], [0, "Until I stop it"]].forEach(([m, l]) => aRow.append(btn(l, async () => { const r = await call("awake_start", { minutes: m }); toast(ok(r) && r ? "Keeping your Mac awake" : ok(r) ? "Could not start" : errText(r)); })));
     tools.awakeStop = btn("Stop", () => call("awake_set", { on: false }), "danger");
     aRow.append(tools.awakeStop);
     const aMin = el("input"), aCustom = el("div", "pill");
-    aMin.type = "number"; aMin.min = 1; aMin.max = 1440; aMin.placeholder = "Minutes"; aMin.style.width = "96px";
-    aCustom.append(aMin, btn("Start", () => { const m = Math.round(Number(aMin.value)); if (m >= 1 && m <= 1440) call("awake_start", { minutes: m }); else toast("1 to 1440 minutes"); }));
+    aMin.type = "text"; aMin.placeholder = "Minutes, or until 18:30"; aMin.style.flex = "1";
+    const startCustom = async () => {
+      const m = minutesFrom(aMin.value);
+      if (m == null) { toast("Type minutes (45) or a time (18:30)"); return; }
+      const r = await call("awake_start", { minutes: m }); toast(ok(r) && r ? `Awake for ${dur(m * 60)}` : errText(r));
+    };
+    aMin.addEventListener("keydown", (e) => { if (e.key === "Enter") startCustom(); });
+    aCustom.append(aMin, btn("Start", startCustom));
     // With the lid closed: the first switch-on installs a small helper (one password dialog).
     const lidSw = el("input", "sw sm"); lidSw.type = "checkbox"; lidSw.setAttribute("aria-label", "Also with the lid closed");
     lidSw.addEventListener("change", async () => {
@@ -732,7 +779,11 @@
     tools.timerVal = timer.cv;
     [5, 10, 25, 45].forEach((m) => tRow.append(btn(m + " min", () => call("timer_start", { secs: m * 60 }))));
     tRow.append(btn("Stop", () => call("timer_stop"), "danger"));
-    timer.append(tRow, el("div", "sub", "Notifies you when it ends. Add the Timer module to the menu bar to watch it count down."));
+    const tIn = el("input"), tCustom = el("div", "pill"); tIn.type = "text"; tIn.placeholder = "Minutes, or until 18:30"; tIn.style.flex = "1";
+    const startTimer = async () => { const m = minutesFrom(tIn.value); if (m == null) { toast("Type minutes (45) or a time (18:30)"); return; } const r = await call("timer_start", { secs: m * 60 }); toast(ok(r) ? `Timer: ${dur(m * 60)}` : errText(r)); };
+    tIn.addEventListener("keydown", (e) => { if (e.key === "Enter") startTimer(); });
+    tCustom.append(tIn, btn("Start", startTimer));
+    timer.append(tRow, tCustom, el("div", "sub", "Notifies you when it ends. Add the Timer module to the menu bar to watch it count down."));
 
     tools.hide = card("Menu bar icons", "eyeoff", "--gpu-a", "--gpu-b"); tools.hideInfo = el("div", "sub");
     const hRow = el("div", "pill");
@@ -918,7 +969,8 @@
     return [
       group("View",
         row("Dashboard style", "Simple shows only percentages and values, like a status board. Also on the Overview tab", viewSel),
-        tiles, cards, note("Cards with no data on this Mac (no GPU, no battery…) stay hidden either way.")),
+        row("Tile size", "Compact fits three tiles per row", select([["", "Large"], ["compact", "Compact"]], () => pref("tilesize", ""), (v) => setPref("tilesize", v))),
+        tiles, cards, note("Click a tile to see its details. Cards with no data on this Mac (no GPU, no battery…) stay hidden either way.")),
       group("Units",
         row("Temperature", null, select([["c", "Celsius"], ["f", "Fahrenheit"]], () => pref("temp", "c"), (v) => setPref("temp", v))),
         row("Network speeds", null, select([["bytes", "Bytes (MB/s)"], ["bits", "Bits (Mbit/s)"]], () => pref("units", "bytes"), (v) => setPref("units", v)))),

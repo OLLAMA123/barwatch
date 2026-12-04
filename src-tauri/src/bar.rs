@@ -486,7 +486,7 @@ pub fn update(bar: &mut Bar, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: 
             let key = hash(&img.rgba);
             if key != it.picture {
                 let t0 = Instant::now();
-                let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+                set_picture(&it.tray, img);
                 ICON_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
                 ICON_N.fetch_add(1, Relaxed);
                 it.picture = key;
@@ -499,6 +499,30 @@ pub fn update(bar: &mut Bar, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: 
             it.tip_at = Instant::now();
         }
     }
+}
+
+/// Puts a new picture on a status item. Main thread. On macOS the image goes straight onto the
+/// item's button (no PNG round trip); tray-icon's own path is the fallback.
+fn set_picture(tray: &TrayIcon, img: widget::Img) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::MainThreadMarker;
+        let done = tray.with_inner_tray_icon(move |t| {
+            let (Some(item), Some(mtm)) = (t.ns_status_item(), MainThreadMarker::new()) else { return Err(img) };
+            match (item.button(mtm), widget::to_nsimage(&img)) {
+                (Some(button), Some(image)) => {
+                    button.setImage(Some(&image));
+                    Ok(())
+                }
+                _ => Err(img),
+            }
+        });
+        if let Ok(Err(img)) = done {
+            let _ = tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
 }
 
 /// Screen rectangle of the leftmost status item, to anchor the dashboard when it is opened

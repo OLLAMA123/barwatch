@@ -91,7 +91,7 @@ npm install && npm run tauri build      # needs Rust (rustup) and Xcode command 
 - **Battery**: level, state, time left, power draw, charger wattage, maximum capacity, cycles, temperature, top energy users.
 - **Sensors**: grouped temperatures (CPU cores, SSD, battery, power management) with a "show all" list. **Bluetooth** peripheral batteries. **Clocks** for any time zones.
 - **Menu bar widgets** per module: history bars, history line, bar, ring or number only, and a global **Numbers only** switch (also in the right-click menu) for just the percentages. Choose modules, order and labels. One item per module or a single combined item.
-- **Dashboard**: **Simple** view (large number tiles that turn orange or red when high, no graphs) or **Detailed** cards; pick the tiles and cards in Settings › Dashboard.
+- **Dashboard**: **Simple** view (large or compact number tiles that turn orange or red when high, no graphs; click one for its details, or copy them all as text) or **Detailed** cards; pick the tiles and cards in Settings › Dashboard.
 
 ### Ping (network monitor)
 
@@ -123,7 +123,7 @@ open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 
 ### Keep awake (Amphetamine-style)
 
-- Sessions of 15 min to 8 h or open-ended, from the dashboard, the menu (**Keep awake for…**), `barwatch awake 30` or `barwatch://awake?minutes=30`.
+- Sessions of any length up to 24 h, until a clock time (type `18:30`) or open-ended, from the dashboard, the menu (**Keep awake for…**), `barwatch awake 30` or `barwatch://awake?minutes=30`.
 - Option to let the display sleep while the Mac stays awake; notifications when a session starts or ends; start a session at launch.
 - **Triggers**: stay awake while on the power adapter, while the battery is above a level, while the CPU is busy, while chosen apps run, on chosen Wi-Fi networks, while an external display is connected, or while a download or upload runs (held a minute after it slows). Stopping by hand pauses the trigger until its condition clears. The dashboard says which trigger keeps the Mac awake.
 - **AI agents**: stays awake while Claude Code, OpenCode, Kilo Code, Codex, Gemini CLI, Aider (or any command you list) is working, and lets the Mac sleep once it is done. "Working" is output in its terminal (they all animate a spinner while busy) or 2% CPU or more from the agent and everything it started (builds, tests); "done" is quiet for 1-30 minutes. Then a notification ("Claude Code finished"), and optionally the display or the whole Mac goes to sleep. Agents can keep working with the lid closed (power helper). The screen may sleep while an agent works. One process scan every 5 s, in-process (no `pgrep`), about 2 ms.
