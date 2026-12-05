@@ -393,7 +393,11 @@ fn plain_host(raw: &str) -> Option<String> {
         h = h.split(':').next().unwrap_or("");
     }
     let h = h.trim_matches(['[', ']']);
-    let ok = !h.is_empty() && h.len() <= 253 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    // No leading `-`: the host is an argument of `traceroute`, which would read it as an option.
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && !h.starts_with('-')
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
     ok.then(|| h.to_ascii_lowercase())
 }
 
@@ -466,7 +470,6 @@ fn dedupe(v: &mut Vec<String>) {
 impl Settings {
     pub fn sanitize(&mut self) {
         self.bar.retain(|m| valid_module(m));
-        dedupe(&mut self.bar);
         dedupe(&mut self.bar);
         if self.bar_mode != "single" {
             self.bar_mode = "items".into();
@@ -597,6 +600,8 @@ mod tests {
         assert_eq!(normalize_host("2606:4700::1111").as_deref(), Some("2606:4700::1111"));
         assert_eq!(normalize_host("[2606:4700::1111]").as_deref(), Some("2606:4700::1111"));
         assert_eq!(normalize_host("bad host!"), None);
+        assert_eq!(normalize_host("-w"), None, "would be a traceroute option");
+        assert_eq!(normalize_target("tcp:-p:80"), None);
         assert_eq!(normalize_host("   "), None);
     }
 

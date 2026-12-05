@@ -572,7 +572,7 @@ pub fn mark_paused(bar: &mut Bar) {
         let img = widget::compose(&parts);
         let key = hash(&img.rgba);
         if key != it.picture {
-            let _ = it.tray.set_icon_templated(Some(Image::new_owned(img.rgba, img.w, img.h)));
+            set_picture(&it.tray, img);
             it.picture = key;
         }
         it.parts = parts;
