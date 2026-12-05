@@ -192,7 +192,7 @@ fn timer_start(app: &AppHandle, secs: u64) {
         let still_ours = lock(&st.timer).is_some_and(|(e, _)| e == end);
         if still_ours {
             *lock(&st.timer) = None;
-            alerts::notify("Timer finished", &format!("{} minutes are up.", secs / 60));
+            alerts::notify("Timer finished", &format!("Your {} timer is up.", span(secs)));
             st.wake();
         }
     });
@@ -1133,7 +1133,8 @@ fn spawn_sampler(app: AppHandle) {
                     let want = stats::Want {
                         gpu: has("gpu"),
                         battery: has("batt") || aw.low_battery > 0 || aw.on_power || aw.battery_above > 0 || cfg.battery_interval_s > 0,
-                        temps: has("temp") || aw.max_temp_c > 0,
+                        // The "running hot" alert too: without it the alert never saw a temperature.
+                        temps: has("temp") || aw.max_temp_c > 0 || cfg.alerts.enabled && cfg.alerts.temp_c > 0,
                         // The Wi-Fi module itself, or the network trigger (which needs the name).
                         wifi: has("wifi") || !aw.wifi.is_empty(),
                         detail: ui,
@@ -1976,6 +1977,23 @@ async fn cli_action(app: &AppHandle, action: &str, arg: &str) -> Result<Value, S
     }))
 }
 
+/// A pid `proc_quit` may signal: in `i32` range (a wrapped 4294967295 is -1, which signals every
+/// process of this user), not launchd and not Top Frame itself.
+fn quit_target(pid: i64) -> Option<i32> {
+    i32::try_from(pid).ok().filter(|p| *p > 1 && i64::from(*p) != i64::from(std::process::id()))
+}
+
+/// `barwatch://` links can be opened by any web page or app. They must not arm the lid action
+/// (it powers the Mac off on lid close) or change the battery charge limit; disarming, skipping
+/// and cancelling stay allowed.
+fn url_allowed(action: &str, arg: &str) -> bool {
+    match action {
+        "charge" => false,
+        "lid" => matches!(arg, "off" | "skip" | "cancel"),
+        _ => true,
+    }
+}
+
 /// Every request from the UI process and the command line lands here.
 pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, String> {
     let st = app.state::<AppState>();
@@ -2026,10 +2044,13 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             to_json(apply_settings(app, &st, new)?)
         }
         "settings_reset" => to_json(apply_settings(app, &st, Settings::default())?),
-        "procs" => to_json(lock(&st.procs).get_or_insert_with(stats::Procs::new).top(6)),
+        // About 20 ms of process table reading: off the two async workers the ping probes time on.
+        "procs" => {
+            let a = app.clone();
+            to_json(blocking(move || lock(&a.state::<AppState>().procs).get_or_insert_with(stats::Procs::new).top(6)).await?)
+        }
         "procs_stop" => {
             *lock(&st.procs) = None;
-            st.trim_in.store(2, Relaxed);
             st.trim_in.store(3, Relaxed);
             Ok(Value::Null)
         }
@@ -2088,14 +2109,16 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 return Err(hide::status().note);
             }
             let mode = parse_mode(str_arg(&args, "mode")?)?;
-            {
+            let just_enabled = {
                 let mut g = lock(&st.cfg);
-                if mode == hide::Mode::Hidden && !g.hide.enabled {
+                let off = mode == hide::Mode::Hidden && !g.hide.enabled;
+                if off {
                     let c = Arc::make_mut(&mut g);
                     c.hide.enabled = true;
                     let _ = c.save(&st.cfg_path);
                 }
-            }
+                off
+            };
             let cfg = lock(&st.cfg).hide.clone();
             let gen = st.hide_gen.fetch_add(1, Relaxed) + 1;
             let a = app.clone();
@@ -2104,7 +2127,11 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             if mode != hide::Mode::Hidden {
                 schedule_rehide(app, gen, cfg.auto_rehide_s);
             }
-            rebuild_bar(app);
+            // Only for the chevron the first hide adds: a rebuild lifts the hiding for 2 s, which
+            // flashed every hidden icon at each hide or reveal from the dashboard.
+            if just_enabled {
+                rebuild_bar(app);
+            }
             to_json(hide::status())
         }
         // Kept for older UI code: `on = true` hides, `false` reveals everything.
@@ -2127,11 +2154,9 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
         }
         "proc_quit" => {
             let pid = args.get("pid").and_then(Value::as_i64).ok_or("missing pid")?;
-            if pid <= 1 || pid == i64::from(std::process::id()) {
-                return Err("refusing to quit that process".into());
-            }
+            let pid = quit_target(pid).ok_or("refusing to quit that process")?;
             // SAFETY: a plain SIGTERM; the kernel refuses processes this user does not own.
-            if unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0 {
+            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
                 to_json("asked to quit")
             } else {
                 Err(std::io::Error::last_os_error().to_string())
@@ -2465,6 +2490,13 @@ pub fn run() {
                 let action = url.host_str().unwrap_or("").to_string();
                 // Every query value, in order: `move?icon=Tailscale&to=hidden` is "Tailscale hidden".
                 let arg = url.query_pairs().map(|(_, v)| v.into_owned()).collect::<Vec<_>>().join(" ");
+                if !url_allowed(&action, &arg) {
+                    alerts::notify(
+                        "Link ignored",
+                        &format!("barwatch://{action} links are off for safety. Use the menu or `barwatch {action}`."),
+                    );
+                    continue;
+                }
                 let a = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = cli_action(&a, &action, &arg).await;
@@ -2475,4 +2507,34 @@ pub fn run() {
             let _ = app;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_quit_never_signals_everything() {
+        assert_eq!(quit_target(4_294_967_295), None, "wraps to -1: every process of this user");
+        assert_eq!(quit_target(4_294_967_296), None, "wraps to 0: our process group");
+        assert_eq!(quit_target(-1), None);
+        assert_eq!(quit_target(1), None);
+        assert_eq!(quit_target(i64::from(std::process::id())), None);
+        assert_eq!(quit_target(4242), Some(4242));
+    }
+
+    #[test]
+    fn links_cannot_arm_the_lid_action() {
+        for (action, arg) in [("lid", ""), ("lid", "on"), ("lid", "60"), ("lid", "preview"), ("charge", "80"), ("charge", "")] {
+            assert!(!url_allowed(action, arg), "{action} {arg}");
+        }
+        for (action, arg) in [("lid", "off"), ("lid", "cancel"), ("toggle", ""), ("timer", "25"), ("move", "Tailscale hidden")] {
+            assert!(url_allowed(action, arg), "{action} {arg}");
+        }
+    }
+
+    #[test]
+    fn spans_read_naturally() {
+        assert_eq!((span(45), span(1500), span(7200), span(5400)), ("1 min".into(), "25 min".into(), "2 h".into(), "1 h 30 min".into()));
+    }
 }

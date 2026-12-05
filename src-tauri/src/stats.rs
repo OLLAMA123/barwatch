@@ -199,6 +199,10 @@ pub struct Sampler {
     up_h: Ring,
     disk: (u64, u64),
     disk_io: (f64, f64),
+    /// Last disk read: I/O counters are bytes since then, not since the last tick.
+    disk_at: Instant,
+    /// The previous tick read the details (dashboard open).
+    detail: bool,
     vols: Vec<Vol>,
     ticks: Option<mach::Ticks>,
     load: mach::CpuLoad,
@@ -310,6 +314,8 @@ impl Sampler {
             up_h: Ring::default(),
             disk: (0, 0),
             disk_io: (0.0, 0.0),
+            disk_at: Instant::now(),
+            detail: false,
             vols: vec![],
             ticks: mach::cpu_ticks(),
             load: mach::CpuLoad::default(),
@@ -388,21 +394,31 @@ impl Sampler {
         }
         let (down, up) = (down as f64 / dt, up as f64 / dt);
 
-        // Every 30 s when shown, every 5 min otherwise (the menu's disk row).
-        if want.detail || want.disk && self.n % 15 == 1 || self.n % 150 == 1 {
-            self.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage().with_io_usage());
-            self.vols = volumes(&self.disks);
+        // Free space costs about 25 ms (it asks macOS's purgeable-space service): when the dashboard
+        // opens, then every 15 ticks while shown, every 150 otherwise (the menu's disk row). The
+        // dashboard's read / write rates are about 1 ms, so they are read every tick there.
+        let space = want.detail && !self.detail || (want.detail || want.disk) && self.n % 15 == 1 || self.n % 150 == 1;
+        if space || want.detail {
+            let kind = if space { DiskRefreshKind::nothing().with_storage() } else { DiskRefreshKind::nothing() };
+            self.disks.refresh_specifics(true, kind.with_io_usage());
+            if space {
+                self.vols = volumes(&self.disks);
+            }
             let data = self
                 .disks
                 .iter()
                 .find(|d| d.mount_point() == Path::new("/System/Volumes/Data"))
                 .or_else(|| self.disks.iter().find(|d| d.mount_point() == Path::new("/")));
             if let Some(d) = data {
-                self.disk = (d.total_space().saturating_sub(d.available_space()), d.total_space());
-                let io = d.usage();
-                self.disk_io = (io.read_bytes as f64 / dt, io.written_bytes as f64 / dt);
+                if space {
+                    self.disk = (d.total_space().saturating_sub(d.available_space()), d.total_space());
+                }
+                let (io, secs) = (d.usage(), self.disk_at.elapsed().as_secs_f64().max(0.05));
+                self.disk_io = (io.read_bytes as f64 / secs, io.written_bytes as f64 / secs);
             }
+            self.disk_at = Instant::now();
         }
+        self.detail = want.detail;
 
         let (mut gpu, mut gpu_name) = (None, None);
         if want.gpu || want.detail {
@@ -481,11 +497,17 @@ impl Sampler {
         }
         s.battery = self.batt.clone();
         if want.temps || want.detail {
-            if self.comps.is_none() {
+            // About 45 ms (a round trip per sensor to the system's HID service) for values that
+            // change slowly: every 5th tick, every 3rd while the dashboard is open.
+            let fresh = self.comps.is_none();
+            if fresh {
                 self.comps = Components::new_with_refreshed_list().ok();
             }
-            if let Some(c) = self.comps.as_mut() {
-                c.refresh(false);
+            let due = fresh || self.n % if want.detail { 3 } else { 5 } == 1;
+            if let Some(c) = self.comps.as_mut().filter(|_| due) {
+                if !fresh {
+                    c.refresh(false);
+                }
                 self.temps = read_temps(c);
             }
             (s.cpu_temp, s.gpu_temp) = summarize_temps(&self.temps);

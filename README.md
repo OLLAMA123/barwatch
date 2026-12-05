@@ -121,6 +121,8 @@ barwatch pause | resume | status | quit
 open "barwatch://toggle"         open "barwatch://timer?minutes=25"
 ```
 
+Any web page can open a `barwatch://` link, so links cannot arm the lid action or change the charge limit (disarming, skipping and cancelling work); use the menu or the command line for those.
+
 ### Keep awake (Amphetamine-style)
 
 - Sessions of any length up to 24 h, until a clock time (type `18:30`) or open-ended, from the dashboard, the menu (**Keep awake for…**), `barwatch awake 30` or `barwatch://awake?minutes=30`.

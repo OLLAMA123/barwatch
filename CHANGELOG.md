@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.1
+
+Fixes from a full error and performance review.
+
+- **Security**
+  - `barwatch://` links (which any web page can open) could arm the lid action, which powers the Mac off when the lid closes, and change the battery charge limit. Those links are now ignored with a notification; disarming, skipping and cancelling still work, and the menu and command line are unchanged.
+  - Installing the power helper copied two files from your temporary folder into a root-owned location while the password dialog waited, so another program running as you could swap them and run code as root. The files now travel inside the administrator command itself.
+  - Quitting a process from the Processes list sent the request's pid through a 32-bit cast: a crafted value of 4294967295 became -1, which signals every process you own. Out-of-range pids are refused.
+  - A host starting with `-` (ping targets, traceroute) was passed to `traceroute` as an option. Refused now.
+- **Fixes**
+  - Hiding or revealing from the dashboard rebuilt every menu bar item, which lifts the hiding for 2 s: all hidden icons flashed each time. The rebuild now only happens when the first hide adds the chevron.
+  - The "Mac is running hot" alert never fired unless the Temperature module was in the menu bar or the keep-awake heat limit was set: nothing else read the temperature.
+  - The dashboard's disk read / write rates showed a huge spike on opening (minutes of I/O divided by one second).
+  - The timer notification said "0 minutes are up" for timers under a minute; it now names the length ("25 min", "1 h 30 min").
+- **Performance** (measured on an M3 Max, macOS 27.2)
+  - With the dashboard open, one sampling tick took 82 ms and now takes 29 ms: free disk space (25 ms per read, it asks macOS's purgeable-space service) is read when the dashboard opens and every 15 s instead of every second, and temperatures (45 ms per read, a round trip per sensor) every 3 s. Disk rates are still read every second (1 ms).
+  - With the Temperature module in the menu bar, temperatures are read every 5th update instead of every one.
+  - The process list (about 20 ms per refresh) no longer blocks one of the two async workers that run ping, DNS and every dashboard request.
+
 ## 0.11.0
 
 - **About 40% less CPU in the menu bar** (measured on an M3 Max, macOS 27.2: 0.93 s instead of 1.53 s of CPU per 2 minutes, 19 MB):

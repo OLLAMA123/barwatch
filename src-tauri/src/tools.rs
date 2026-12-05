@@ -552,28 +552,26 @@ fn helper_plist_xml(uid: u32) -> String {
 
 /// Installs the helper with one administrator password. It stays installed (and starts with
 /// the Mac), so arming the lid action never asks again.
+/// Shell words that write `content` to `path` as root with `mode`. The content travels inside the
+/// command (base64: no quotes or shell characters), never through a file in the user's temporary
+/// folder that another process of the user could swap while the password dialog waits.
+fn root_write(content: &str, path: &str, mode: &str) -> String {
+    let b64 = crate::hide::base64(content.as_bytes());
+    format!("/bin/echo {b64} | /usr/bin/base64 -D > {path} && /usr/sbin/chown root:wheel {path} && /bin/chmod {mode} {path}")
+}
+
 pub fn helper_install() -> Result<(), String> {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    let dir = std::env::temp_dir().join(format!("barwatch-helper-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let (sh, pl) = (dir.join("helper.sh"), dir.join("helper.plist"));
-    std::fs::write(&sh, HELPER).and_then(|_| std::fs::write(&pl, helper_plist_xml(uid))).map_err(|e| e.to_string())?;
-    let (shs, pls) = (sh.to_string_lossy().into_owned(), pl.to_string_lossy().into_owned());
-    if ![&shs, &pls].iter().all(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))) {
-        return Err("unsupported temporary folder path".into());
-    }
-    let res = crate::dns::admin(&format!(
-        "/bin/mkdir -p /Library/PrivilegedHelperTools && \
-         /usr/bin/install -o root -g wheel -m 755 {shs} {script} && \
-         /usr/bin/install -o root -g wheel -m 644 {pls} {plist} && \
+    let (script, plist) = (helper_script(), helper_plist());
+    crate::dns::admin(&format!(
+        "/bin/mkdir -p /Library/PrivilegedHelperTools && {} && {} && \
          (/bin/launchctl bootout system/{HELPER_LABEL} 2>/dev/null; true) && \
          /bin/launchctl bootstrap system {plist}",
-        script = helper_script(),
-        plist = helper_plist(),
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    res.map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })?;
+        root_write(HELPER, &script, "755"),
+        root_write(&helper_plist_xml(uid), &plist, "644"),
+    ))
+    .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })?;
     // launchd starts it at once; wait for its pipe.
     for _ in 0..40 {
         if helper_send("ping") {
@@ -794,6 +792,23 @@ mod tests {
         let plist = helper_plist_xml(501);
         assert!(plist.contains("<string>501</string>") && plist.contains(HELPER_LABEL));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The install command carries the files itself; run its write step unprivileged into a
+    /// private folder (chown to root fails, so stop before it) and compare byte for byte.
+    #[test]
+    fn helper_files_travel_inside_the_install_command() {
+        let dir = std::env::temp_dir().join(format!("bw-rootwrite-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, content) in [HELPER.to_string(), helper_plist_xml(501), "x".into(), "xy".into()].iter().enumerate() {
+            let path = dir.join(format!("f{i}")).to_string_lossy().into_owned();
+            let cmd = root_write(content, &path, "644");
+            let write = cmd.split(" && ").next().unwrap();
+            assert!(!write.contains(['\'', '"', '\\', '$', '`', ';']), "{write}");
+            assert!(Command::new("/bin/sh").args(["-c", write]).status().unwrap().success());
+            assert_eq!(&std::fs::read_to_string(&path).unwrap(), content);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
