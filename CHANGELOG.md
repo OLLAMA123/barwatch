@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.2
+
+- **Double-click on the chevron now reveals every icon.** The menu bar library Top Frame uses reports no double clicks on macOS, so a double click revealed and then hid the icons again. Top Frame now counts the second click itself, within your system's double-click time.
+- **Turning Hide on no longer makes Top Frame's own icons vanish.** Hiding started before macOS had placed the new chevron, so Top Frame's icons could disappear until the watchdog rebuilt them up to 40 s later, all icons flashing. Hiding now waits until the icons are placed, as it does at launch. This applies to ⌥⌘,, the menu, the dashboard and Settings.
+- **Click away, hover and middle click work right after turning Hide on** from ⌥⌘,, the menu or the dashboard. Before, they only started after a restart.
+- **Reveal all says why when there is nothing to reveal.** With hiding off it did nothing at all. It now says hiding is off, and that missing icons are hidden by macOS (System Settings › Menu Bar) or do not fit next to the notch. The dashboard's Hide / Reveal buttons also show their errors now.
+
 ## 0.11.1
 
 Fixes from a full error and performance review.

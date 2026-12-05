@@ -1563,18 +1563,8 @@ pub fn hide_toggle(app: &AppHandle) {
     if !hide::supported() {
         return;
     }
-    let st = app.state::<AppState>();
-    let enabled = lock(&st.cfg).hide.enabled;
-    if !enabled {
-        {
-            let mut g = lock(&st.cfg);
-            let c = Arc::make_mut(&mut g);
-            c.hide.enabled = true;
-            let _ = c.save(&st.cfg_path);
-        }
-        rebuild_bar(app); // the chevron appears
-        st.hide_gen.fetch_add(1, Relaxed);
-        hide_post(app, hide::Mode::Hidden);
+    if !lock(&app.state::<AppState>().cfg).hide.enabled {
+        hide_enable(app);
         announce_hidden();
         return;
     }
@@ -1585,10 +1575,35 @@ pub fn hide_toggle(app: &AppHandle) {
     hide_to(app, to);
 }
 
-/// Double-click on the chevron and ⌃⌥⌘,.
+/// First use of hiding: saves it as on, adds the chevron, starts the mouse monitor (click away,
+/// hover, middle click), and hides once macOS has placed the new items.
+fn hide_enable(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let cfg = {
+        let mut g = lock(&st.cfg);
+        let c = Arc::make_mut(&mut g);
+        c.hide.enabled = true;
+        let _ = c.save(&st.cfg_path);
+        c.hide.clone()
+    };
+    st.hide_gen.fetch_add(1, Relaxed);
+    rebuild_bar(app);
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || sync_mouse(&a, &cfg));
+    hide_after_placed(app, hide::Mode::Hidden);
+}
+
+const NOTHING_HIDDEN: &str = "Hiding is off, so no icon is hidden.";
+
+/// Double-click on the chevron, ⌃⌥⌘, and the menu.
 pub fn hide_reveal_all(app: &AppHandle) {
     if lock(&app.state::<AppState>().cfg).hide.enabled {
         hide_to(app, hide::Mode::All);
+    } else {
+        alerts::notify(
+            "Nothing to reveal",
+            "Hiding is off. Icons missing anyway are hidden by macOS (System Settings › Menu Bar) or do not fit next to the notch.",
+        );
     }
 }
 
@@ -1720,16 +1735,12 @@ fn apply_settings(app: &AppHandle, st: &AppState, settings: Settings) -> Result<
         let (cfg, was_enabled) = (new.hide.clone(), old.hide.enabled);
         let a = app.clone();
         let _ = app.run_on_main_thread(move || {
-            // Re-applying while hidden picks up allow-list changes; turning the feature on hides at once.
-            let mode = if !cfg.enabled {
-                hide::Mode::All
-            } else if !was_enabled {
-                hide::Mode::Hidden
-            } else {
-                hide::mode()
-            };
-            if !cfg.enabled || !was_enabled || hide::mode() != hide::Mode::All {
-                let _ = do_hide(&a, mode, &cfg);
+            if cfg.enabled && !was_enabled {
+                // The chevron is being added: hide once macOS has placed it.
+                hide_after_placed(&a, hide::Mode::Hidden);
+            } else if !cfg.enabled || hide::mode() != hide::Mode::All {
+                // Re-applying while hidden picks up allow-list changes.
+                let _ = do_hide(&a, if cfg.enabled { hide::mode() } else { hide::Mode::All }, &cfg);
             }
             sync_mouse(&a, &cfg);
         });
@@ -2109,16 +2120,13 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
                 return Err(hide::status().note);
             }
             let mode = parse_mode(str_arg(&args, "mode")?)?;
-            let just_enabled = {
-                let mut g = lock(&st.cfg);
-                let off = mode == hide::Mode::Hidden && !g.hide.enabled;
-                if off {
-                    let c = Arc::make_mut(&mut g);
-                    c.hide.enabled = true;
-                    let _ = c.save(&st.cfg_path);
+            if !lock(&st.cfg).hide.enabled {
+                if mode != hide::Mode::Hidden {
+                    return Err(NOTHING_HIDDEN.into());
                 }
-                off
-            };
+                hide_enable(app);
+                return to_json(hide::status());
+            }
             let cfg = lock(&st.cfg).hide.clone();
             let gen = st.hide_gen.fetch_add(1, Relaxed) + 1;
             let a = app.clone();
@@ -2126,11 +2134,6 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             on_main(app, move || do_hide(&a, mode, &c2)).await.ok_or("timed out talking to the menu bar")??;
             if mode != hide::Mode::Hidden {
                 schedule_rehide(app, gen, cfg.auto_rehide_s);
-            }
-            // Only for the chevron the first hide adds: a rebuild lifts the hiding for 2 s, which
-            // flashed every hidden icon at each hide or reveal from the dashboard.
-            if just_enabled {
-                rebuild_bar(app);
             }
             to_json(hide::status())
         }

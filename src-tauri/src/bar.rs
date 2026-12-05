@@ -388,21 +388,41 @@ fn hash(bytes: &[u8]) -> u64 {
 fn click_handler(module: String) -> impl Fn(&TrayIcon<Wry>, TrayIconEvent) + Send + Sync + 'static {
     move |tray, ev| {
         let app = tray.app_handle();
-        match ev {
-            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } => {
-                if click_extra(&module) {
-                } else if module == CHEVRON {
-                    app::hide_toggle(app);
-                } else if module == "awake" {
-                    app::awake_toggle(app);
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = ev {
+            if click_extra(&module) {
+            } else if module == CHEVRON {
+                // tray-icon reports no double clicks on macOS: the second click of one reveals all.
+                let mut last = ping::lock(&CHEVRON_CLICK);
+                let now = Instant::now();
+                if double_click(*last, now, double_click_time()) {
+                    *last = None;
+                    app::hide_reveal_all(app);
                 } else {
-                    ui::open_at(app, rect, &module);
+                    *last = Some(now);
+                    app::hide_toggle(app);
                 }
+            } else if module == "awake" {
+                app::awake_toggle(app);
+            } else {
+                ui::open_at(app, rect, &module);
             }
-            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } if module == CHEVRON => app::hide_reveal_all(app),
-            _ => {}
         }
     }
+}
+
+/// Time of the chevron's last single click.
+static CHEVRON_CLICK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// The system's double-click time (System Settings › Accessibility › Pointer Control).
+fn double_click_time() -> Duration {
+    #[cfg(target_os = "macos")]
+    return Duration::from_secs_f64(objc2_app_kit::NSEvent::doubleClickInterval().clamp(0.15, 5.0));
+    #[cfg(not(target_os = "macos"))]
+    Duration::from_millis(500)
+}
+
+fn double_click(last: Option<Instant>, now: Instant, within: Duration) -> bool {
+    last.is_some_and(|t| now.saturating_duration_since(t) <= within)
 }
 
 fn face_for(module: &str, cfg: &Settings, s: &Snapshot, v: &ping::View, ctx: &Ctx) -> Face {
@@ -732,5 +752,14 @@ mod tests {
         cfg.bar_mode = "items".into();
         cfg.bar.clear();
         assert_eq!(item_modules(&cfg), vec![MAIN]);
+    }
+
+    #[test]
+    fn chevron_double_click() {
+        let (t, within) = (Instant::now(), Duration::from_millis(400));
+        assert!(!double_click(None, t, within), "first click");
+        assert!(double_click(Some(t), t + Duration::from_millis(300), within));
+        assert!(!double_click(Some(t), t + Duration::from_millis(500), within), "two single clicks");
+        assert!(double_click_time() >= Duration::from_millis(150));
     }
 }
