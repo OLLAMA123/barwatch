@@ -787,7 +787,8 @@
 
     tools.hide = card("Menu bar icons", "eyeoff", "--gpu-a", "--gpu-b"); tools.hideInfo = el("div", "sub");
     const hRow = el("div", "pill");
-    hRow.append(btn("Hide", () => call("hide_mode", { mode: "hidden" })), btn("Reveal", () => call("hide_mode", { mode: "revealed" })), btn("Reveal all", () => call("hide_mode", { mode: "all" })));
+    const hideMode = async (mode) => { const r = await call("hide_mode", { mode }); if (!ok(r)) toast(errText(r)); };
+    hRow.append(btn("Hide", () => hideMode("hidden")), btn("Reveal", () => hideMode("revealed")), btn("Reveal all", () => hideMode("all")));
     // Find a menu bar app (⌥⌘K): type, then Return or a click reveals its icon and closes the dashboard.
     const hFind = el("input"), hList = el("div", "list applist");
     hFind.type = "search"; hFind.placeholder = "Find a menu bar app  ⌥⌘K"; hFind.className = "find";
