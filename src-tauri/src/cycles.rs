@@ -94,6 +94,13 @@ pub struct Tracker {
     fresh: bool,
 }
 
+impl Drop for Tracker {
+    /// Flush the last few minutes of totals when the app quits normally.
+    fn drop(&mut self) {
+        let _ = self.save();
+    }
+}
+
 impl Tracker {
     pub fn new(dir: &Path) -> Self {
         let path = dir.join("battery_cycles.json");

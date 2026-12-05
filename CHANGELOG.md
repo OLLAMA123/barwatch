@@ -4,7 +4,7 @@
 
 - **Battery cycle care is built in.** The Battery card now shows the pack's exact cycle count
   against its rated life, an estimate of the cycles avoided by running from the power adapter,
-  the measured AC energy behind that estimate, and a projection per 30 days. The tray menu gains
+  the measured AC energy behind that estimate, and a projection per 30 days at 8 hours a day on the adapter. The tray menu gains
   a "Saved" row.
 - The estimate uses the battery controller's accumulated system-energy counter and the pack's
   design energy (4,629 mAh × 11.58 V ≈ 53.6 Wh), so it measures energy that never passed through
