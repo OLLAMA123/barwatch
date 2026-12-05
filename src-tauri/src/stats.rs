@@ -3,7 +3,7 @@
 //! Memory discipline: fixed-size ring buffers, selective sysinfo refreshes, and the heavy
 //! parts (sensors, Wi-Fi, Bluetooth, process list) are only read while the UI is open.
 
-use crate::{history, mach, wifi::Wifi};
+use crate::{cycles, history, mach, wifi::Wifi};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -156,6 +156,8 @@ pub struct Snapshot {
     pub ifaces: Vec<Iface>,
     pub wifi: Option<Wifi>,
     pub battery: Option<iokit::Battery>,
+    /// Battery cycle count and modelled cycles saved on AC.
+    pub cycles: Option<cycles::Report>,
     pub temps: Vec<Temp>,
     pub cpu_temp: Option<f32>,
     pub gpu_temp: Option<f32>,
@@ -212,6 +214,7 @@ pub struct Sampler {
     usage_path: PathBuf,
     usage_saved: Instant,
     batt: Option<iokit::Battery>,
+    cycles: cycles::Tracker,
     temps: Vec<Temp>,
     /// Sensor list, kept between ticks: enumerating it is far dearer than refreshing it.
     comps: Option<Components>,
@@ -377,6 +380,7 @@ impl Sampler {
             usage_path: usage_path.to_path_buf(),
             usage_saved: Instant::now(),
             batt: None,
+            cycles: cycles::Tracker::new(usage_path.parent().unwrap_or(Path::new("."))),
             temps: vec![],
             comps: None,
             wifi: None,
@@ -538,10 +542,17 @@ impl Sampler {
             ..Snapshot::default()
         };
 
-        if want.battery || self.n % 30 == 1 || (want.detail && self.n % 3 == 1) {
+        let fresh_batt = want.battery || self.n % 30 == 1 || (want.detail && self.n % 3 == 1);
+        if fresh_batt {
             self.batt = iokit::battery();
         }
         s.battery = self.batt.clone();
+        if fresh_batt {
+            if let Some(b) = self.batt.as_ref() {
+                self.cycles.observe(b, history::unix_now());
+            }
+        }
+        s.cycles = self.cycles.report(history::unix_now());
         if want.temps || want.detail {
             // About 45 ms (a round trip per sensor to the system's HID service) for values that
             // change slowly: every 5th tick.

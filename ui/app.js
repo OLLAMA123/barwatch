@@ -464,7 +464,7 @@
     swap(disk.extra, io.join(), () => [kvEl(io)]);
   }
 
-  function updateBatt(b, temps) {
+  function updateBatt(b, temps, cycles) {
     const bt = temps.find((t) => t.label.toLowerCase().includes("battery"));
     set(ov.batt.cv, pct(b.percent));
     const rows = [
@@ -473,7 +473,10 @@
       b.watts != null ? [b.charging ? "Charging power" : "Power draw", b.watts.toFixed(1) + " W"] : null,
       b.adapter_watts ? ["Charger", b.adapter_watts + " W"] : null,
       b.health != null ? ["Maximum capacity", b.health.toFixed(0) + "%"] : null,
-      b.cycles != null ? ["Cycles", String(b.cycles)] : null,
+      cycles ? ["Cycles", `${cycles.actual_cycles} used · ${cycles.used_pct.toFixed(1)}% of ${cycles.design_cycles.toLocaleString()}`] : b.cycles != null ? ["Cycles", String(b.cycles)] : null,
+      cycles ? ["Avoided on AC", `${cycles.saved_cycles.toFixed(2)} cycles since ${cycles.since}`] : null,
+      cycles ? ["Measured on AC", `${cycles.ac_hours.toFixed(1)} h · ${cycles.energy_wh.toFixed(1)} Wh`] : null,
+      cycles ? ["Projected", `≈${cycles.per_30d.toFixed(0)} cycles / 30 d avoided`] : null,
       bt ? ["Temperature", tmp(bt.c)] : b.temp_c != null ? ["Temperature", tmp(b.temp_c, 1)] : null,
     ];
     swap(ov.batt.body, Math.round(b.percent) + rows.join(), () => [bar(b.percent / 100, "--batt-a", "--mem-b"), kvEl(rows)]);
@@ -502,11 +505,10 @@
     if (on(ov.net)) updateNet(s);
     if (on(ov.wifi)) { hide(ov.wifi, !s.wifi); if (s.wifi) updateWifi(s.wifi); }
     if (on(ov.disk)) updateDisk(s);
-    if (on(ov.batt)) { hide(ov.batt, !s.battery); if (s.battery) updateBatt(s.battery, s.temps); }
+    if (on(ov.batt)) { hide(ov.batt, !s.battery); if (s.battery) updateBatt(s.battery, s.temps, s.cycles); }
     if (on(ov.gpu)) {
       hide(ov.gpu, s.gpu == null);
-      if (s.gpu != null) { set($(".ct", ov.gpu), s.gpu_name || "GPU"); set(ov.gpu.cv, pct(s.gpu)); ov.gpu.spark.set(s.gpu_hist, 100); swap(ov.gpu.extra, s.gpu_temp != null ? tmp(s.gpu_temp) : "", () => (s.gpu_temp != null ? [kvEl([["Temperature", tmp(s.gpu_temp)]])] : [])); }
-    }
+      if (s.gpu != null) { set($(".ct", ov.gpu), s.gpu_name || "GPU"); set(ov.gpu.cv, pct(s.gpu)); ov.gpu.spark.set(s.gpu_hist, 100); swap(ov.gpu.extra, s.gpu_temp != null ? tmp(s.gpu_temp) : "", () => (s.gpu_temp != null ? [kvEl([["Temperature", tmp(s.gpu_temp)]])] : [])); }    }
     if (on(ov.sens)) {
       hide(ov.sens, !s.temps.length);
       if (s.temps.length) {

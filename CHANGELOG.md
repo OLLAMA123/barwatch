@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.12.0
+
+- **Battery cycle care is built in.** The Battery card now shows the pack's exact cycle count
+  against its rated life, an estimate of the cycles avoided by running from the power adapter,
+  the measured AC energy behind that estimate, and a projection per 30 days. The tray menu gains
+  a "Saved" row.
+- The estimate uses the battery controller's accumulated system-energy counter and the pack's
+  design energy (4,629 mAh × 11.58 V ≈ 53.6 Wh), so it measures energy that never passed through
+  the battery. Charging energy is not counted, and time spent deliberately discharging above the
+  charge limit counts as battery time.
+- Totals are persisted in `battery_cycles.json` next to the settings, so they survive restarts
+  and reboots. Gaps while the app was not running are never invented; a controller reset only
+  rebaselines the counters.
+
 ## 0.11.4
 
 - **The dashboard costs about half as much CPU while open.** One sampling tick took 35 ms on average and now takes 17 ms (median 21 → 6 ms, M3 Max, macOS 27.2). Wi-Fi details (about 4 ms per read) are read every 3 s instead of every second, and temperatures (45 ms per read) every 5 s instead of every 3 s.

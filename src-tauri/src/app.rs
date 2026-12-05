@@ -133,6 +133,10 @@ fn menu_rows(cfg: &Settings, s: &stats::Snapshot, v: &ping::View) -> Vec<String>
         ),
         None => "Battery    —".into(),
     };
+    let saved = match &s.cycles {
+        Some(c) => format!("Saved    {:.2} cycles (est.)", c.saved_cycles),
+        None => "Saved    —".into(),
+    };
     let best =
         v.targets.iter().filter(|t| t.last.is_some()).min_by(|a, b| a.last.partial_cmp(&b.last).unwrap_or(std::cmp::Ordering::Equal));
     let ping = match best {
@@ -145,6 +149,7 @@ fn menu_rows(cfg: &Settings, s: &stats::Snapshot, v: &ping::View) -> Vec<String>
         format!("Disk    {} of {}", fmt::gb(s.disk_used), fmt::gb(s.disk_total)),
         format!("Network    ↓ {}/s   ↑ {}/s", fmt::rate(s.net_down), fmt::rate(s.net_up)),
         batt,
+        saved,
         ping,
     ]
 }
@@ -1248,7 +1253,7 @@ fn spawn_updater(app: &AppHandle) {
 fn build_menu(app: &AppHandle, cfg: &Settings) -> tauri::Result<MenuParts> {
     let row = |text: &str| MenuItem::with_id(app, "open", text, true, None::<&str>);
     let head = MenuItem::with_id(app, "head", concat!("Top Frame ", env!("CARGO_PKG_VERSION")), false, None::<&str>)?;
-    let rows = ["CPU", "Memory", "Disk", "Network", "Battery", "Ping"]
+    let rows = ["CPU", "Memory", "Disk", "Network", "Battery", "Saved", "Ping"]
         .into_iter()
         .map(|t| row(t).map(|r| (r, String::new())))
         .collect::<tauri::Result<Vec<_>>>()?;
