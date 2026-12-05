@@ -1493,7 +1493,7 @@ fn watch_icons(app: &AppHandle) {
 
 /// Switches the menu bar to `mode`. Main thread only.
 fn do_hide(app: &AppHandle, mode: hide::Mode, cfg: &HideSettings) -> Result<(), String> {
-    let result = hide::apply(cfg, mode);
+    let result = hide::apply(cfg, mode).map(|_| ());
     let st = app.state::<AppState>();
     if let Some(item) = st.menu.get().and_then(|m| m.hide.as_ref()) {
         let _ = item.set_checked(hide::mode() == hide::Mode::Hidden);
@@ -2309,6 +2309,7 @@ pub fn run() {
 
             let handle = app.handle().clone();
             let data_dir = handle.path().app_config_dir()?;
+            hide::set_log_path(data_dir.join("hide.log"));
             let cfg_path = data_dir.join("settings.json");
             let first_run = !cfg_path.exists();
             let mut cfg = Settings::load(&cfg_path);

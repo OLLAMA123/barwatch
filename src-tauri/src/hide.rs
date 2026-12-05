@@ -11,7 +11,11 @@
 
 use crate::settings::HideSettings;
 use serde::Serialize;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU8, Ordering::Relaxed},
+    sync::OnceLock,
+};
 
 /// Bundle id of the bundled app: must always stay visible or the user loses the menu.
 pub const OWN_ID: &str = "io.github.ollama123.barwatch";
@@ -31,6 +35,28 @@ pub enum Mode {
 }
 
 static MODE: AtomicU8 = AtomicU8::new(2);
+
+/// Where to append the hide/reveal trace, if the app set a path at startup.
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_log_path(p: PathBuf) {
+    let _ = LOG_PATH.set(p);
+}
+
+/// Appends one line to the hide trace so a stubborn reveal can be diagnosed from the file.
+/// Keeps the file to roughly the last 48 KB.
+fn log(msg: &str) {
+    let Some(path) = LOG_PATH.get() else { return };
+    let line = format!("{}  {msg}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
+    text.push_str(&line);
+    if text.len() > 64 * 1024 {
+        let cut = text.len() - 48 * 1024;
+        let start = text[cut..].find('\n').map(|i| cut + i + 1).unwrap_or(cut);
+        text = text[start..].to_string();
+    }
+    let _ = std::fs::write(path, text);
+}
 
 pub fn mode() -> Mode {
     match MODE.load(Relaxed) {
@@ -103,16 +129,25 @@ pub fn allowlist(cfg: &HideSettings, own: &str, mode: Mode, running: &[String]) 
 }
 
 /// Switches the menu bar to `mode`. Main thread only.
-pub fn apply(cfg: &HideSettings, mode: Mode) -> Result<(), String> {
+pub fn apply(cfg: &HideSettings, mode: Mode) -> Result<usize, String> {
     if mode == Mode::All || !cfg.enabled {
         deactivate();
-        return Ok(());
+        return Ok(0);
     }
     let running: Vec<String> = if mode == Mode::Revealed { running_apps(false).into_iter().map(|a| a.id).collect() } else { vec![] };
     let (items, ids) = allowlist(cfg, OWN_ID, mode, &running);
-    activate(&items, &ids)?;
-    set_mode(mode);
-    Ok(())
+    let allowed = ids.len();
+    match activate(&items, &ids) {
+        Ok(()) => {
+            set_mode(mode);
+            log(&format!("apply mode={mode:?} allowed={allowed} running={} enabled={}", running.len(), cfg.enabled));
+            Ok(allowed)
+        }
+        Err(e) => {
+            log(&format!("apply mode={mode:?} FAILED: {e}"));
+            Err(e)
+        }
+    }
 }
 
 pub fn status() -> Status {
@@ -137,6 +172,7 @@ pub use imp::{activate, is_active, running_apps, supported};
 pub fn deactivate() {
     imp::deactivate();
     set_mode(Mode::All);
+    log("deactivate (all icons shown)");
 }
 
 #[cfg(target_os = "macos")]
@@ -220,9 +256,13 @@ mod imp {
             let done = RcBlock::new(|err: *mut NSError| {
                 if !err.is_null() {
                     eprintln!("barwatch: menu bar assertion failed to activate");
+                    super::log("assertion callback: FAILED");
                     ACTIVE.store(false, Relaxed);
-                } else if std::env::var_os("BARWATCH_DEBUG").is_some() {
-                    eprintln!("barwatch: menu bar assertion active");
+                } else {
+                    if std::env::var_os("BARWATCH_DEBUG").is_some() {
+                        eprintln!("barwatch: menu bar assertion active");
+                    }
+                    super::log("assertion callback: ok");
                 }
             });
             let _: () = msg_send![&*assertion, activateWithConfiguration: &*config, completionHandler: &*done];

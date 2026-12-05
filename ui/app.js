@@ -851,7 +851,7 @@
       hList.replaceChildren(...rows.map((a) => {
         const sec = hideCfg ? SECTION_OF(hideCfg, a.id) : "hidden", r = el("button", "li approw");
         r.append(appIcon(a), el("span", "grow", a.name), el("span", "tag " + sec, SECTION_NAME[sec]));
-        r.addEventListener("click", async () => { await call("hide_mode", { mode: sec === "always" ? "all" : "revealed" }); closeWindow(); });
+        r.addEventListener("click", async () => { const res = await call("hide_mode", { mode: sec === "always" ? "all" : "revealed" }); if (ok(res)) closeWindow(); else toast(errText(res)); });
         return r;
       }), ...(rows.length ? [] : [el("div", "sub", "No running app matches.")]));
     };

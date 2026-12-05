@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **The dashboard no longer silently swallows a failed reveal.** Clicking a menu bar app in the
+  "Find a menu bar app" list ran the reveal and closed the window whatever the result. It now keeps
+  the window open and says why when the reveal fails.
+- **Hide/reveal is traced in `hide.log`** next to the settings: each switch records the mode, how
+  many bundle identifiers were allowed, and whether macOS accepted the assertion. This is to
+  diagnose a report that revealing does not bring back a third-party icon.
+
 ## 0.11.4
 
 - **The dashboard costs about half as much CPU while open.** One sampling tick took 35 ms on average and now takes 17 ms (median 21 → 6 ms, M3 Max, macOS 27.2). Wi-Fi details (about 4 ms per read) are read every 3 s instead of every second, and temperatures (45 ms per read) every 5 s instead of every 3 s.
