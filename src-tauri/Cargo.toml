@@ -37,7 +37,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 [dev-dependencies]
 # Only the widget gallery test writes PNGs.
-png = "0.17"
+png = "0.18"
 
 [features]
 # Set by `tauri build`; embeds the UI instead of expecting a dev server.
