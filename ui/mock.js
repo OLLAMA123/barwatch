@@ -33,7 +33,7 @@
   const charge = { supported: true, limit: 80, limits: [80, 85, 90, 95, 100] };
   const lid = { supported: true, helper: false, armed: false, armed_left: null, pending_left: null, skip_next: false, action: "power off", log: ["14:02:11  armed: closing the lid will power off", "14:05:40  lid closed: ignored, an external display is connected"] };
   const api = {
-    dash: () => ({ version: "0.7.0", paused: false, lid, awake, awake_left: awake ? 1500 : null, awake_trigger: awake, awake_why: "Claude Code is working", agents: [{ name: "Claude Code", pid: 4211, working: true }, { name: "OpenCode", pid: 5120, working: false }], awake_stats: [2, 5400], timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
+    dash: () => ({ version: "0.12.0", paused: false, lid, awake, awake_left: awake ? 1500 : null, awake_trigger: awake, awake_why: "Claude Code is working", agents: [{ name: "Claude Code", pid: 4211, working: true }, { name: "OpenCode", pid: 5120, working: false }], awake_stats: [2, 5400], timer: timer ? [Math.max(1, timer - Math.floor(Date.now() / 1000)), 300] : null, hide: hideMode,
       outages: [{ start: Math.floor(Date.now() / 1000) - 7200, end: Math.floor(Date.now() / 1000) - 7100 }, { start: Math.floor(Date.now() / 1000) - 86400, end: Math.floor(Date.now() / 1000) - 86400 + 45 }],
       snap: {
       host: "MacBook-Pro", os: "macOS 27.2.1", uptime: 191000, cpu: H.cpu.at(-1), cpu_user: H.cpu.at(-1) * 0.7, cpu_system: H.cpu.at(-1) * 0.3, cpu_idle: 100 - H.cpu.at(-1),
@@ -46,6 +46,7 @@
       ifaces: [{ name: "en0", ips: ["192.168.1.24", "2a02:8109::24"] }],
       wifi: { on: true, ssid: null, rssi: -63, noise: -93, tx_rate: 288, channel: 44, band: 5, name_access: "ask" },
       battery: { percent: 83, charging: true, plugged: true, full: false, cycles: 497, health: 89.3, temp_c: null, adapter_watts: 96, watts: 38.6, minutes: 47 },
+      cycles: { actual_cycles: 497, design_cycles: 1000, used_pct: 49.7, saved_cycles: 12.43, energy_wh: 666.2, ac_hours: 27.1, avg_ac_w: 24.6, per_30d: 110.3, today_saved: 0.16, tracked_days: 41.2, since: "2026-10-25", samples: 11842, reset_gaps: 3 },
       temps: [{ label: "PMU tdie1", c: 65.8 }, { label: "PMU tdie2", c: 68.3 }, { label: "PMU tdev1", c: 56.2 }, { label: "NAND CH0 temp", c: 43 }, { label: "gas gauge battery", c: 34 }],
       bluetooth: [{ name: "Magic Keyboard", percent: 72 }, { name: "Magic Trackpad", percent: 15 }],
       sensors: { fans: [{ rpm: 2410, min: 2317, max: 6898 }, { rpm: 0, min: 2502, max: 7450 }], power: [["System total", 18.4], ["Power adapter", 52.9], ["GPU", 0.18]], voltage: [["Power adapter", 19.5]], current: [["Power adapter", 2.7]], system_w: 18.4, cpu_mhz: [["Efficiency cores", 1648], ["Performance cores", 3204]], gpu_mhz: 444 } },

@@ -92,6 +92,21 @@ pub struct Battery {
     /// Absolute power flow in watts (negative number = discharging is shown via `charging`).
     pub watts: Option<f32>,
     pub minutes: Option<u32>,
+    /// Battery current, mA. Positive = charging, negative = discharging.
+    pub amperage_ma: Option<i32>,
+    /// Plugged in AND not supplying the system from the battery (a charge-limited Mac can be
+    /// "plugged in" while it deliberately discharges back to the limit).
+    pub on_ac: bool,
+    /// Pack capacities in mAh, and the rated cycle life when the pack reports it.
+    pub design_mah: Option<u32>,
+    pub design_cycles: Option<u32>,
+    /// Controller energy counters: accumulated system energy (µWh), accumulated input power,
+    /// and the batch count that says how much time those deltas cover.
+    pub acc_energy: Option<u64>,
+    pub acc_power: Option<u64>,
+    pub acc_count: Option<u64>,
+    /// Instantaneous system power in, mW.
+    pub sys_mw: Option<u64>,
 }
 
 fn parse_battery(p: &Props) -> Option<Battery> {
@@ -103,14 +118,18 @@ fn parse_battery(p: &Props) -> Option<Battery> {
     let design = cap("DesignCapacity");
     let raw_max = cap("NominalChargeCapacity").or_else(|| cap("AppleRawMaxCapacity"));
     let minutes = p.int("TimeRemaining").filter(|m| (0..65535).contains(m)).map(|m| m as u32);
+    let ma = p.int("InstantAmperage").filter(|v| *v != 0).or_else(|| p.int("Amperage")).unwrap_or(0) as i32;
     let watts = match (p.int("Voltage"), p.int("Amperage")) {
         (Some(mv), Some(ma)) => Some((mv as f64 * ma as f64 / 1e6).abs() as f32),
         _ => None,
     };
+    let tele = p.dict("PowerTelemetryData");
+    let counter = |key: &'static str| tele.as_ref().and_then(|t| t.int(key)).and_then(|v| u64::try_from(v).ok());
+    let plugged = p.flag("ExternalConnected").unwrap_or(false);
     Some(Battery {
         percent: (100.0 * cur as f32 / max as f32).clamp(0.0, 100.0),
         charging: p.flag("IsCharging").unwrap_or(false),
-        plugged: p.flag("ExternalConnected").unwrap_or(false),
+        plugged,
         full: p.flag("FullyCharged").unwrap_or(false),
         cycles: p.int("CycleCount").and_then(|c| u32::try_from(c).ok()),
         health: match (raw_max, design) {
@@ -121,6 +140,14 @@ fn parse_battery(p: &Props) -> Option<Battery> {
         watts,
         adapter_watts: p.dict("AdapterDetails").and_then(|a| a.int("Watts")).and_then(|w| u32::try_from(w).ok()).filter(|w| *w > 0),
         minutes,
+        amperage_ma: Some(ma),
+        on_ac: plugged && ma > -100,
+        design_mah: design.and_then(|v| u32::try_from(v).ok()),
+        design_cycles: p.int("DesignCycleCount9C").and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0),
+        acc_energy: counter("AccumulatedSystemEnergyConsumed"),
+        acc_power: counter("AccumulatedSystemPowerIn"),
+        acc_count: counter("SystemPowerInAccumulatorCount"),
+        sys_mw: counter("SystemPowerIn"),
     })
 }
 

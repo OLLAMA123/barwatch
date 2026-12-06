@@ -12,6 +12,7 @@ mod alerts;
 mod app;
 mod bar;
 mod charge;
+mod cycles;
 mod dns;
 #[cfg(target_os = "macos")]
 mod dock;
