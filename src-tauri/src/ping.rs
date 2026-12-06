@@ -251,12 +251,14 @@ impl Prober {
             }
             Prober::Icmp { host, ident, pinger, seq, fails, tcp, since, port } => {
                 // On the fallback, stay on TCP and only now and then see whether ICMP is back.
+                let mut tcp_failed = false;
                 if *tcp {
                     *since += 1;
                     if *since % ICMP_RETRY_EVERY != 0 {
                         if let Some(r) = tcp_rtt(host, *port).await {
                             return Some(r);
                         }
+                        tcp_failed = true;
                     }
                 }
                 if pinger.is_none() {
@@ -276,7 +278,9 @@ impl Prober {
                 *fails += 1;
                 // ICMP silent: if TCP 443 answers, the host is up and only ICMP is blocked.
                 if *tcp || *fails >= FALLBACK_AFTER {
-                    let r = tcp_rtt(host, *port).await;
+                    // Not a second 1.5 s connect in one probe: it slowed sampling (and outage
+                    // detection) by half while a host on the fallback was down.
+                    let r = if tcp_failed { None } else { tcp_rtt(host, *port).await };
                     if r.is_some() && !*tcp {
                         (*tcp, *since) = (true, 0);
                     }
