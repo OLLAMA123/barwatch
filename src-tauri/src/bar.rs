@@ -627,6 +627,24 @@ mod tests {
         Part::Mini { label: label.into(), value: value.into(), reserve }
     }
 
+    /// `cargo test -- --ignored --nocapture bench_face`: per-call time of `combined` (three
+    /// default modules) and of the hash `update` takes of every new picture.
+    #[test]
+    #[ignore]
+    fn bench_face() {
+        let (cfg, ctx, s, v) = (Settings::default(), Ctx::default(), snap(), view(Some(14.2)));
+        let img = widget::compose(&combined(&cfg, &s, &v, &ctx).parts);
+        for (name, f) in [
+            ("combined", &(|| drop(std::hint::black_box(combined(&cfg, &s, &v, &ctx)))) as &dyn Fn()),
+            ("hash", &(|| _ = std::hint::black_box(hash(&img.rgba)))),
+        ] {
+            (0..100).for_each(|_| f());
+            let t0 = Instant::now();
+            (0..5000).for_each(|_| f());
+            println!("{name}: {:.4} ms per call", t0.elapsed().as_secs_f64() * 1e3 / 5000.0);
+        }
+    }
+
     #[test]
     fn default_widgets() {
         let (cfg, ctx) = (Settings::default(), Ctx::default());

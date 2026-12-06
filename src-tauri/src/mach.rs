@@ -61,6 +61,72 @@ mod imp {
         *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
     }
 
+    /// Byte counters of the interfaces `keep` accepts, read with one `NET_RT_IFLIST2` sysctl.
+    /// sysinfo reads the same table, then one more sysctl per interface (tunnels included) and
+    /// `getifaddrs` for addresses nobody asks for between dashboard visits: about 1 ms against
+    /// 0.1 ms here.
+    #[derive(Default)]
+    pub struct NetBytes {
+        buf: Vec<u8>,
+        /// Interface index to (counted, bytes in, bytes out at the previous read). macOS never
+        /// reuses an index while it is up, so each name is looked up once.
+        seen: std::collections::HashMap<u16, (bool, u64, u64)>,
+        live: Vec<u16>,
+    }
+
+    impl NetBytes {
+        /// (received, sent) since the previous call; 0 for an interface seen the first time.
+        pub fn delta(&mut self, keep: fn(&str) -> bool) -> (u64, u64) {
+            // SAFETY: `sysctl` writes at most `len` bytes into `buf` (null only asks for the size).
+            let iflist = |buf: *mut u8, len: &mut usize| unsafe {
+                let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+                libc::sysctl(mib.as_mut_ptr(), mib.len() as _, buf.cast(), len, std::ptr::null_mut(), 0) == 0
+            };
+            let mut len = self.buf.len();
+            if !iflist(self.buf.as_mut_ptr(), &mut len) {
+                // Too small (or empty on the first call): ask for the size, with room to grow.
+                let asked = iflist(std::ptr::null_mut(), &mut len);
+                self.buf.resize(len + len / 4 + 256, 0);
+                len = self.buf.len();
+                if !asked || !iflist(self.buf.as_mut_ptr(), &mut len) {
+                    return (0, 0);
+                }
+            }
+            let (mut down, mut up, mut at) = (0u64, 0u64, 0usize);
+            self.live.clear();
+            while at + std::mem::size_of::<libc::if_msghdr>() <= len {
+                // SAFETY: the kernel wrote whole messages; reads stay inside `len` and are unaligned-safe.
+                let h: libc::if_msghdr = unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(at).cast()) };
+                let next = at + (h.ifm_msglen as usize).max(1);
+                if h.ifm_type == libc::RTM_IFINFO2 as u8 && next <= len && h.ifm_msglen as usize >= std::mem::size_of::<libc::if_msghdr2>()
+                {
+                    // SAFETY: the length check above covers the whole struct.
+                    let m: libc::if_msghdr2 = unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(at).cast()) };
+                    let (idx, rx, tx) = (m.ifm_index, m.ifm_data.ifi_ibytes, m.ifm_data.ifi_obytes);
+                    let e = self.seen.entry(idx).or_insert_with(|| {
+                        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+                        // SAFETY: `name` is IF_NAMESIZE bytes, as if_indextoname requires.
+                        let p = unsafe { libc::if_indextoname(idx as _, name.as_mut_ptr()) };
+                        // SAFETY: on success `p` is the NUL-terminated `name`.
+                        let counted = !p.is_null() && unsafe { std::ffi::CStr::from_ptr(p) }.to_str().is_ok_and(keep);
+                        (counted, rx, tx)
+                    });
+                    if e.0 {
+                        down += rx.saturating_sub(e.1);
+                        up += tx.saturating_sub(e.2);
+                    }
+                    (e.1, e.2) = (rx, tx);
+                    self.live.push(idx);
+                }
+                at = next;
+            }
+            if self.live.len() != self.seen.len() {
+                self.seen.retain(|i, _| self.live.contains(i));
+            }
+            (down, up)
+        }
+    }
+
     pub fn cpu_ticks() -> Option<Ticks> {
         let mut count: libc::natural_t = 0;
         let mut info: libc::processor_info_array_t = std::ptr::null_mut();
@@ -125,6 +191,13 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::*;
+    #[derive(Default)]
+    pub struct NetBytes;
+    impl NetBytes {
+        pub fn delta(&mut self, _: fn(&str) -> bool) -> (u64, u64) {
+            (0, 0)
+        }
+    }
     pub fn cpu_ticks() -> Option<Ticks> {
         None
     }
@@ -136,7 +209,7 @@ mod imp {
     }
 }
 
-pub use imp::{cpu_ticks, memory, perf_cores};
+pub use imp::{cpu_ticks, memory, perf_cores, NetBytes};
 
 #[cfg(test)]
 mod tests {
@@ -168,5 +241,23 @@ mod tests {
         assert!((l.user + l.system + l.idle - 100.0).abs() < 0.5, "{l:?}");
         let m = memory().expect("memory");
         assert!(m.used() > 0 && m.free > 0 && m.wired > 0, "{m:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn net_bytes_count_loopback_traffic() {
+        let mut n = NetBytes::default();
+        let sys = || sysinfo::Networks::new_with_refreshed_list().unwrap();
+        let (mut nets, keep): (_, fn(&str) -> bool) = (sys(), |n| n == "lo0");
+        n.delta(|n| n == "lo0");
+        let (a, b) = (std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+        for _ in 0..100 {
+            a.send_to(&[0u8; 1000], b.local_addr().unwrap()).unwrap();
+        }
+        let (down, up) = n.delta(|n| n == "lo0");
+        nets.refresh(true);
+        let theirs: u64 = nets.iter().filter(|(k, _)| keep(&k.to_string_lossy())).map(|(_, d)| d.total_received()).sum();
+        assert!(down >= 100_000 && up >= 100_000, "{down} {up}");
+        assert!(theirs >= down, "sysinfo total {theirs}");
     }
 }

@@ -4,38 +4,57 @@
 use core_foundation::{
     base::{kCFAllocatorDefault, CFType, TCFType},
     boolean::CFBoolean,
-    dictionary::{CFDictionary, CFDictionaryRef, CFMutableDictionaryRef},
+    dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
     string::CFString,
 };
-use io_kit_sys::{IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperties, IOServiceGetMatchingServices, IOServiceMatching};
+use io_kit_sys::{
+    types::io_registry_entry_t, IOIteratorNext, IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceGetMatchingServices,
+    IOServiceMatching,
+};
 use serde::Serialize;
-use std::{ffi::CStr, ptr};
+use std::ffi::CStr;
 
-pub struct Props(CFDictionary<CFString, CFType>);
+/// One registry entry's properties, or a dictionary nested in one.
+pub enum Props {
+    Dict(CFDictionary<CFString, CFType>),
+    Entry(io_registry_entry_t),
+}
 
 impl Props {
+    /// Reading a key from the entry costs about 5 us; copying the whole property table (what
+    /// `IORegistryEntryCreateCFProperties` does) costs 300 us for a battery and we read 15 keys.
+    fn get(&self, key: &'static str) -> Option<CFType> {
+        let key = CFString::from_static_string(key);
+        match self {
+            Props::Dict(d) => d.find(key).map(|v| v.clone()),
+            Props::Entry(svc) => {
+                // SAFETY: `svc` is a live registry entry; a non-null result follows the create rule.
+                let v = unsafe { IORegistryEntryCreateCFProperty(*svc, key.as_concrete_TypeRef(), kCFAllocatorDefault, 0) };
+                // SAFETY: just checked non-null.
+                (!v.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(v) })
+            }
+        }
+    }
     pub fn int(&self, key: &'static str) -> Option<i64> {
-        self.0.find(CFString::from_static_string(key))?.downcast::<CFNumber>()?.to_i64()
+        self.get(key)?.downcast::<CFNumber>()?.to_i64()
     }
     pub fn flag(&self, key: &'static str) -> Option<bool> {
-        self.0.find(CFString::from_static_string(key))?.downcast::<CFBoolean>().map(bool::from)
+        self.get(key)?.downcast::<CFBoolean>().map(bool::from)
     }
     pub fn dict(&self, key: &'static str) -> Option<Props> {
-        let v = self.0.find(CFString::from_static_string(key))?;
-        let d = v.downcast::<CFDictionary>()?;
+        let d = self.get(key)?.downcast::<CFDictionary>()?;
         // SAFETY: re-typing a dictionary we just proved is one; the get rule retains it.
-        Some(Props(unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(d.as_concrete_TypeRef()) }))
+        Some(Props::Dict(unsafe { CFDictionary::<CFString, CFType>::wrap_under_get_rule(d.as_concrete_TypeRef()) }))
     }
     pub fn text(&self, key: &'static str) -> Option<String> {
-        self.0.find(CFString::from_static_string(key))?.downcast::<CFString>().map(|s| s.to_string())
+        self.get(key)?.downcast::<CFString>().map(|s| s.to_string())
     }
 }
 
-/// Calls `f` with the properties of every registry entry of IOKit class `class`.
+/// Calls `f` with every registry entry of IOKit class `class`.
 pub fn for_each(class: &CStr, mut f: impl FnMut(&Props)) {
-    // SAFETY: plain IOKit calls; every object we obtain is released, and the property
-    // dictionary is adopted under the create rule so CoreFoundation frees it.
+    // SAFETY: plain IOKit calls; every object we obtain is released.
     unsafe {
         let matching = IOServiceMatching(class.as_ptr());
         if matching.is_null() {
@@ -51,11 +70,7 @@ pub fn for_each(class: &CStr, mut f: impl FnMut(&Props)) {
             if svc == 0 {
                 break;
             }
-            let mut props: CFMutableDictionaryRef = ptr::null_mut();
-            if IORegistryEntryCreateCFProperties(svc, &mut props, kCFAllocatorDefault, 0) == 0 && !props.is_null() {
-                let dict = CFDictionary::<CFString, CFType>::wrap_under_create_rule(props as CFDictionaryRef);
-                f(&Props(dict));
-            }
+            f(&Props::Entry(svc));
             IOObjectRelease(svc);
         }
         IOObjectRelease(iter);
