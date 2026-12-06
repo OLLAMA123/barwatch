@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.11.4
+
+- **The dashboard costs about half as much CPU while open.** One sampling tick took 35 ms on average and now takes 17 ms (median 21 → 6 ms, M3 Max, macOS 27.2). Wi-Fi details (about 4 ms per read) are read every 3 s instead of every second, and temperatures (45 ms per read) every 5 s instead of every 3 s.
+- **Lighter menu bar sampling.** One menu bar tick takes a median 0.17 ms instead of 1.34 ms: network byte counts come from one system call per tick, battery and Bluetooth reads fetch only the values they show, and widget fonts are made once. The dashboard skips text and rows that did not change and does not update hidden cards or tabs.
+- **Settings fit at the smallest window size.** "About" and the advanced settings switch were cut off at the bottom of the sidebar.
+- **Highlights follow your accent colour.** The card flash, the focus ring on text fields and the drop area in the menu bar layout editor were always blue.
+- **Reduce Motion is respected everywhere.** With it on (System Settings › Accessibility › Display), the dashboard and Settings switch tabs, toggles and cards without animating.
+- **Fixes**
+  - A CPU or memory value could read "-0%".
+  - Latencies of 9.95-9.99 ms read "10.0ms", one character wider than the item reserves, and a missing value read "NaNms".
+  - A second outage inside the alert cooldown said "Network is down" but never "Network is back".
+  - A host on the TCP fallback that went down was connected to twice per probe, so outages were noticed 1.5 s later.
+  - The "Timer finished" notification could be lost.
+  - A process whose name contains "PID" dropped rows from the energy list.
+  - The Processes list was rebuilt every 2 s, so a click on Quit could miss.
+
 ## 0.11.3
 
 - **Icon spacing is now a one-click choice.** Settings › Menu bar › Icon spacing offers Tight, Compact, Roomy and macOS default, with a preview of the gap. Picking one applies it and refreshes the system's menu bar icons straight away; other apps follow when they restart. It replaces the hidden 1-24 px slider, which always started at 6 px whatever the Mac was set to and needed Apply and then Restart.
