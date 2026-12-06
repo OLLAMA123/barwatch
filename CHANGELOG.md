@@ -1,17 +1,16 @@
 # Changelog
 
-## 0.12.0
+## Unreleased
 
-- **Battery cycle care is built in.** The Battery card now shows the pack's exact cycle count
-  against its rated life, an estimate of the cycles avoided by running from the power adapter,
-  the measured AC energy behind that estimate, and a projection per 30 days at 8 hours a day on the adapter. The tray menu gains
-  a "Saved" row.
+- **Battery cycle care is built in.** The Battery card shows the pack's exact cycle count against
+  its rated life, the cycles the adapter has avoided since tracking began, the measured AC energy
+  behind that figure, and a per-30-day projection. The tray menu gains an "Avoided" row.
 - The estimate uses the battery controller's accumulated system-energy counter and the pack's
-  design energy (4,629 mAh × 11.58 V ≈ 53.6 Wh), so it measures energy that never passed through
+  design energy (4,629 mAh x 11.58 V ~ 53.6 Wh), so it measures energy that never passed through
   the battery. Charging energy is not counted, and time spent deliberately discharging above the
   charge limit counts as battery time.
-- Totals are persisted in `battery_cycles.json` next to the settings, so they survive restarts
-  and reboots. Gaps while the app was not running are never invented; a controller reset only
+- Totals persist in `battery_cycles.json` next to the settings, so they survive restarts and
+  reboots. Gaps while the app was not running are never invented; a controller reset only
   rebaselines the counters.
 
 ## 0.11.4
