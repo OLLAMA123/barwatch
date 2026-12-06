@@ -107,8 +107,7 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
         action => {
             let arg = match (action, arg) {
                 ("awake", None) => "toggle",
-                ("lid", None) => "status",
-                ("charge", None) => "status",
+                ("lid" | "charge", None) => "status",
                 (_, a) => a.unwrap_or(""),
             };
             match rpc::call_blocking("cli", serde_json::json!({ "action": action, "arg": arg })) {
@@ -128,11 +127,10 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("--ui") => {
             let kind = args.get(2).map_or("popover", String::as_str);
-            let anchor = args.iter().position(|a| a == "--anchor").and_then(|j| args.get(j + 1)).and_then(|s| ui::parse_anchor(s));
-            let focus = args.iter().position(|a| a == "--focus").and_then(|j| args.get(j + 1)).map(String::as_str);
-            let material = args.iter().position(|a| a == "--material").and_then(|j| args.get(j + 1)).map_or("solid", String::as_str);
-            let keep = args.iter().position(|a| a == "--keep").and_then(|j| args.get(j + 1)).and_then(|s| s.parse().ok()).unwrap_or(0);
-            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), focus, material, keep);
+            let flag = |name: &str| args.iter().position(|a| a == name).and_then(|j| args.get(j + 1)).map(String::as_str);
+            let anchor = flag("--anchor").and_then(ui::parse_anchor);
+            let keep = flag("--keep").and_then(|s| s.parse().ok()).unwrap_or(0);
+            ui::run_child(kind, anchor, args.iter().any(|a| a == "--welcome"), flag("--focus"), keep);
         }
         Some("--lidpage") => ui::run_lidpage(
             args.get(2).map_or("", String::as_str),

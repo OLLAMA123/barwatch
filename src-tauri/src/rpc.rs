@@ -67,6 +67,14 @@ async fn handle(app: AppHandle, stream: UnixStream) -> io::Result<()> {
     write.write_all(format!("{reply}\n").as_bytes()).await
 }
 
+fn parse_reply(line: &str) -> Result<Value, String> {
+    let reply: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    match reply.get("err") {
+        Some(e) => Err(e.as_str().unwrap_or("error").to_string()),
+        None => Ok(reply["ok"].clone()),
+    }
+}
+
 /// Blocking client for the command line (`barwatch toggle`, ...). No async runtime needed.
 pub fn call_blocking(cmd: &str, args: Value) -> Result<Value, String> {
     use std::io::{BufRead, BufReader, Write};
@@ -75,11 +83,7 @@ pub fn call_blocking(cmd: &str, args: Value) -> Result<Value, String> {
     writeln!(s, "{}", json!({ "cmd": cmd, "args": args })).map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
-    let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    match reply.get("err") {
-        Some(e) => Err(e.as_str().unwrap_or("error").to_string()),
-        None => Ok(reply["ok"].clone()),
-    }
+    parse_reply(&line)
 }
 
 /// Client side, used by the UI process.
@@ -97,11 +101,7 @@ pub async fn call(cmd: &str, args: Value) -> Result<Value, String> {
         .await
         .map_err(|_| "timed out waiting for the menu bar process".to_string())?
         .map_err(io_err)?;
-    let reply: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-    match reply.get("err") {
-        Some(e) => Err(e.as_str().unwrap_or("error").to_string()),
-        None => Ok(reply["ok"].clone()),
-    }
+    parse_reply(&line)
 }
 
 #[cfg(test)]
