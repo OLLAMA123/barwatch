@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
 
 - **Battery cycle care is built in.** The Battery card shows the pack's exact cycle count against
   its rated life, the cycles the adapter has avoided since tracking began, the measured AC energy
