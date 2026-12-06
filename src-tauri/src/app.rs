@@ -2276,6 +2276,11 @@ pub async fn dispatch(app: &AppHandle, cmd: &str, args: Value) -> Result<Value, 
             Ok(Value::Null)
         }
         "icon_spacing_set" => icon_spacing(args.get("px").and_then(Value::as_u64).map(|n| n as u32)),
+        // `null`: not set, macOS's own spacing.
+        "icon_spacing_get" => to_json(
+            tools::run_timeout("/usr/bin/defaults", &["-currentHost", "read", "-globalDomain", "NSStatusItemSpacing"], 5)
+                .and_then(|s| s.trim().parse::<u32>().ok()),
+        ),
         "diagnostics" => to_json(diagnostics(&st)),
         "autostart_get" => to_json(app.autolaunch().is_enabled().unwrap_or(false)),
         "autostart_set" => {

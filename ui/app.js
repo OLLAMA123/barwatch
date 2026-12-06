@@ -656,6 +656,7 @@
   };
 
   async function pollProcs() {
+    if (window.__hidden) return; // closed but kept ready: no process table reads nobody sees
     const p = await call("procs");
     if (!ok(p)) return;
     const mk = (title, ico, a, b, rows, f) => {
@@ -980,6 +981,39 @@
     ];
   }
 
+  // Gap between menu bar icons (NSStatusItemSpacing). Picking one applies it at once: it writes
+  // the setting and restarts the system's menu bar items, so the change shows straight away.
+  const GAPS = [[4, "Tight"], [8, "Compact"], [12, "Roomy"], [null, "macOS default"]];
+  function spacingRow() {
+    const prev = tpl(`<div class="mbprev" aria-hidden="true">${["activity", "bt", "wifi", "batt"].map(icon).join("")}<b>9:41</b></div>`);
+    const seg = el("div", "vseg"); seg.setAttribute("role", "radiogroup"); seg.setAttribute("aria-label", "Icon spacing");
+    let cur = null;
+    // macOS draws its default at about 16 pt; the preview shows that.
+    const show = (v) => { cur = v; prev.style.setProperty("--g", v ?? 16); $$("button", seg).forEach((b) => { const on = b.value === String(v); b.classList.toggle("on", on); b.setAttribute("aria-checked", on); }); };
+    const draw = () => {
+      const opts = GAPS.some(([v]) => v === cur) ? GAPS : [...GAPS.slice(0, -1), [cur, cur + " px"], GAPS.at(-1)].sort((a, b) => (a[0] ?? 99) - (b[0] ?? 99));
+      seg.replaceChildren(...opts.map(([v, label]) => {
+        const b = el("button", "", label); b.value = String(v); b.setAttribute("role", "radio");
+        b.addEventListener("click", async () => {
+          if (v === cur || seg.classList.contains("busy")) return;
+          const was = cur; show(v); seg.classList.add("busy");
+          const r = await call("icon_spacing_set", { px: v });
+          const r2 = ok(r) ? await call("menubar_restart") : r;
+          seg.classList.remove("busy");
+          if (ok(r2)) flash(v == null ? "Back to macOS's spacing" : `Icons ${v} px apart`); else { show(was); flash(errText(r2)); }
+        });
+        return b;
+      }));
+      show(cur);
+    };
+    draw();
+    call("icon_spacing_get").then((v) => { if (ok(v)) { cur = v; draw(); } });
+    const r = el("div", "set col");
+    const t = el("div", "t", "Icon spacing"); t.append(el("small", "", "Room between all menu bar icons. The system's icons change at once; other apps' follow when they restart."));
+    r.append(t, wrapEl("spc", seg, prev));
+    return r;
+  }
+
   function menuBarGroups() {
     const order = () => [...S.bar, ...MODS.map((m) => m[0]).filter((m) => !S.bar.includes(m))];
     const wrap = el("div", "mods2");
@@ -1016,6 +1050,7 @@
         row("Numbers only", "Just the percentages and values: no graphs, bars or rings", toggle(() => S.bar_text_only, (v) => { S.bar_text_only = v; redraw(); })),
         row("Show labels", "A small CPU / MEM label above each value", toggle(() => S.bar_labels, (v) => (S.bar_labels = v))),
         row("Layout", "One item per module, or everything in one item", sel),
+        spacingRow(),
         row("Update every", "Longer intervals use less energy", select(SPEEDS, () => S.bar_interval_s, (v) => (S.bar_interval_s = v))),
         adv(row("On battery, update every", "Saves battery while unplugged", select([[0, "Same as above"], [10, "10 s"], [30, "30 s"], [60, "1 min"]], () => S.battery_interval_s || 0, (v) => (S.battery_interval_s = v))))),
       group("Modules", modsRow),
@@ -1109,11 +1144,7 @@
     }
     const now = el("div", "pill");
     [["hidden", "Hide now"], ["revealed", "Reveal"], ["all", "Reveal all"]].forEach(([m, label]) => now.append(btn(label, async () => { const r = await call("hide_mode", { mode: m }); flash(ok(r) ? "Done" : errText(r)); })));
-    const spacing = el("input"); spacing.type = "range"; spacing.min = 1; spacing.max = 16; spacing.value = 6;
-    const sp = el("div", "pill");
-    sp.append(spacing, btn("Apply", async () => { const r = await call("icon_spacing_set", { px: Number(spacing.value) }); flash(ok(r) ? "Saved" : errText(r)); }), btn("Reset", async () => { const r = await call("icon_spacing_set", { px: null }); flash(ok(r) ? "Reset" : errText(r)); }));
-    sp.append(btn("Restart menu bar", async () => { const r = await call("menubar_restart"); flash(ok(r) ? "Restarted" : errText(r)); }));
-    out.push(group("Now", row("Right now", null, now), adv(row("Tighter menu bar icons (experimental)", "Gap between all menu bar icons. Apply, then Restart menu bar for the system's icons; other apps pick it up when they restart.", sp))));
+    out.push(group("Now", row("Right now", null, now)));
     return out;
   }
 
@@ -1340,7 +1371,7 @@
   }
   // A dashboard kept ready after closing comes back: fresh data first, then the window shows.
   window.__reopen = async (f) => {
-    window.__hidden = false; shown.done = false;
+    window.__hidden = false; shown.done = false; clocksCache = null; // world clocks may have changed meanwhile
     if (f) { focusModule.done = true; focusModule(f); }
     await tickOnce(); // straight away, even if an older tick is still waiting for its answer
   };
