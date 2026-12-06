@@ -44,6 +44,11 @@ pub fn run_timeout(cmd: &str, args: &[&str], secs: u64) -> Option<String> {
     reader.join().ok()
 }
 
+/// Detaches all three standard streams (nothing to read, nothing printed).
+fn quiet(c: &mut Command) -> &mut Command {
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+}
+
 // ---------------------------------------------------------------- traceroute
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -219,10 +224,10 @@ pub struct EnergyProc {
 
 pub fn parse_top_power(text: &str) -> Vec<EnergyProc> {
     // Use the last sample: the first one has no deltas yet.
-    let Some(start) = text.rfind("PID") else { return vec![] };
-    text[start..]
-        .lines()
-        .skip(1)
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(head) = lines.iter().rposition(|l| l.starts_with("PID ")) else { return vec![] };
+    lines[head + 1..]
+        .iter()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             let (pid, power) = (f.first()?.parse().ok()?, f.last()?.parse().ok()?);
@@ -289,13 +294,19 @@ pub struct Update {
     pub newer: bool,
 }
 
-pub fn check_update(current: &str) -> Result<Update, String> {
+/// Latest release's tag and JSON from GitHub. `args` are the curl options before the URL.
+fn latest_release(args: &[&str], secs: u64, unreachable: &str) -> Result<(String, Value), String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = run_timeout("/usr/bin/curl", &["-fsSL", "-m", "8", "-H", "Accept: application/vnd.github+json", &url], 12)
-        .filter(|b| !b.is_empty())
-        .ok_or("no public release found (or offline)")?;
+    let mut a = args.to_vec();
+    a.extend(["-H", "Accept: application/vnd.github+json", &url]);
+    let body = run_timeout("/usr/bin/curl", &a, secs).filter(|b| !b.is_empty()).ok_or(unreachable)?;
     let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("unexpected reply from GitHub")?.to_string();
+    Ok((tag, v))
+}
+
+pub fn check_update(current: &str) -> Result<Update, String> {
+    let (tag, v) = latest_release(&["-fsSL", "-m", "8"], 12, "no public release found (or offline)")?;
     Ok(Update { newer: is_newer(&tag, current), url: v["html_url"].as_str().unwrap_or("").to_string(), latest: tag })
 }
 
@@ -327,12 +338,7 @@ fn plist_value(plist: &std::path::Path, key: &str) -> Option<String> {
 /// swap fails half way.
 pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<String>, String> {
     use std::fs;
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = run_timeout("/usr/bin/curl", &["-q", "-fsSL", "-m", "15", "-H", "Accept: application/vnd.github+json", &url], 20)
-        .filter(|b| !b.is_empty())
-        .ok_or("could not reach GitHub")?;
-    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-    let tag = v["tag_name"].as_str().ok_or("unexpected reply from GitHub")?.to_string();
+    let (tag, v) = latest_release(&["-q", "-fsSL", "-m", "15"], 20, "could not reach GitHub")?;
     if !is_newer(&tag, current) {
         return Ok(None);
     }
@@ -356,15 +362,7 @@ pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<S
     let result = (|| {
         let zip = dir.join(&zip_name);
         let zip_s = zip.to_str().ok_or("unsupported temporary folder path")?;
-        let ok = |cmd: &str, args: &[&str]| {
-            Command::new(cmd)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
+        let ok = |cmd: &str, args: &[&str]| quiet(Command::new(cmd).args(args)).status().is_ok_and(|s| s.success());
         if !ok("/usr/bin/curl", &["-q", "-fsSL", "--proto", "=https", "-m", "600", "-o", zip_s, &zip_url]) {
             return Err("the download failed".to_string());
         }
@@ -414,14 +412,13 @@ pub fn update_bundle(bundle: &std::path::Path, current: &str) -> Result<Option<S
 
 /// Opens `bundle` again once this process has exited (after an update).
 pub fn relaunch_after_exit(bundle: &std::path::Path) {
-    let _ = Command::new("/bin/sh")
-        .args(["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"", "relaunch"])
-        .arg(std::process::id().to_string())
-        .arg(bundle)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let _ = quiet(
+        Command::new("/bin/sh")
+            .args(["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$2\"", "relaunch"])
+            .arg(std::process::id().to_string())
+            .arg(bundle),
+    )
+    .spawn();
 }
 
 // ---------------------------------------------------------------- keep awake
@@ -435,7 +432,7 @@ pub fn keep_awake(display: bool, secs: Option<u64>) -> std::io::Result<Child> {
     if let Some(s) = secs {
         c.args(["-t", &s.to_string()]);
     }
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    quiet(&mut c).spawn()
 }
 
 // ---------------------------------------------------------------- power helper (LaunchDaemon)
@@ -560,6 +557,15 @@ fn root_write(content: &str, path: &str, mode: &str) -> String {
     format!("/bin/echo {b64} | /usr/bin/base64 -D > {path} && /usr/sbin/chown root:wheel {path} && /bin/chmod {mode} {path}")
 }
 
+/// osascript reports a dismissed password dialog as error -128.
+fn cancelled(e: String) -> String {
+    if e.contains("-128") {
+        "you cancelled the password dialog".into()
+    } else {
+        e
+    }
+}
+
 pub fn helper_install() -> Result<(), String> {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
@@ -571,7 +577,7 @@ pub fn helper_install() -> Result<(), String> {
         root_write(HELPER, &script, "755"),
         root_write(&helper_plist_xml(uid), &plist, "644"),
     ))
-    .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })?;
+    .map_err(cancelled)?;
     // launchd starts it at once; wait for its pipe.
     for _ in 0..40 {
         if helper_send("ping") {
@@ -590,7 +596,7 @@ pub fn helper_uninstall() -> Result<(), String> {
         helper_script(),
         helper_fifo()
     ))
-    .map_err(|e| if e.contains("-128") { "you cancelled the password dialog".into() } else { e })
+    .map_err(cancelled)
 }
 
 // ---------------------------------------------------------------- lid hook
@@ -640,16 +646,15 @@ pub fn run_hook(raw: &str, action: &str, secs: u32, test: bool) -> Result<String
     use std::os::unix::process::CommandExt;
     let path = check_hook(raw)?;
     let t0 = Instant::now();
-    let mut child = Command::new(&path)
-        .env("BARWATCH_LID_ACTION", action)
-        .env("LIDKILL_MODE", action)
-        .env("BARWATCH_LID_TEST", if test { "1" } else { "0" })
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("could not start it ({e})"))?;
+    let mut child = quiet(
+        Command::new(&path)
+            .env("BARWATCH_LID_ACTION", action)
+            .env("LIDKILL_MODE", action)
+            .env("BARWATCH_LID_TEST", if test { "1" } else { "0" }),
+    )
+    .process_group(0)
+    .spawn()
+    .map_err(|e| format!("could not start it ({e})"))?;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return match status.code() {
@@ -768,13 +773,7 @@ mod tests {
         let fifo = dir.join("p.fifo").to_string_lossy().into_owned();
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let mut h = Command::new("/bin/bash")
-            .args(["-c", HELPER, "helper", &uid.to_string(), &fifo])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut h = quiet(Command::new("/bin/bash").args(["-c", HELPER, "helper", &uid.to_string(), &fifo])).spawn().unwrap();
         let mut sent = false;
         for _ in 0..60 {
             if helper_send_to(&fifo, "ping\nnosleep abc\nnosleep 12x\n$(id)\nquit") {
@@ -859,6 +858,9 @@ mod tests {
         let p = parse_top_power(t);
         assert_eq!(p[0], EnergyProc { pid: 87971, name: "Roblox Player".into(), power: 79.3 });
         assert_eq!(p.len(), 2);
+        // A command name containing "PID" must not be taken for the header.
+        let t = "PID COMMAND POWER\n5  a  1.0\n6  RAPID PIDGEON  2.0\n7  b  3.0\n";
+        assert_eq!(parse_top_power(t).len(), 3);
     }
 
     #[test]

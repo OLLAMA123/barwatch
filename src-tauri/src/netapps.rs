@@ -75,6 +75,10 @@ pub fn deltas(prev: &HashMap<String, (u64, u64)>, cur: &[Conn]) -> Vec<(u32, Str
         .collect()
 }
 
+fn counters(conns: &[Conn]) -> HashMap<String, (u64, u64)> {
+    conns.iter().map(|c| (c.key.clone(), (c.rx, c.tx))).collect()
+}
+
 pub fn snapshot() -> Option<Vec<Conn>> {
     crate::tools::run_timeout("/usr/bin/nettop", &["-x", "-n", "-L", "1", "-J", "bytes_in,bytes_out"], 5).map(|t| parse(&t))
 }
@@ -141,7 +145,7 @@ impl Tracker {
     pub fn sample(&mut self) -> Vec<(String, u64, u64)> {
         let Some(cur) = snapshot() else { return vec![] };
         let d = self.prev.as_ref().map(|p| deltas(p, &cur)).unwrap_or_default();
-        self.prev = Some(cur.iter().map(|c| (c.key.clone(), (c.rx, c.tx))).collect());
+        self.prev = Some(counters(&cur));
         // Forget names of processes that are gone (pids get reused).
         self.names.retain(|pid, _| cur.iter().any(|c| c.pid == *pid));
         let mut per_app: HashMap<String, (u64, u64)> = HashMap::new();
@@ -158,7 +162,7 @@ impl Tracker {
         let Some(a) = snapshot() else { return vec![] };
         std::thread::sleep(std::time::Duration::from_secs_f64(secs));
         let Some(b) = snapshot() else { return vec![] };
-        let prev = a.iter().map(|c| (c.key.clone(), (c.rx, c.tx))).collect();
+        let prev = counters(&a);
         let mut by_pid: HashMap<u32, (String, u64)> = HashMap::new();
         // Connections that were not there in the first reading count from their start.
         for (pid, name, rx, tx) in deltas(&prev, &b) {
@@ -203,7 +207,7 @@ tcp4 127.0.0.1:5000<->127.0.0.1:3000,10,10,
     #[test]
     fn deltas_count_new_and_reused_connections() {
         let first = parse(SAMPLE);
-        let prev: HashMap<_, _> = first.iter().map(|c| (c.key.clone(), (c.rx, c.tx))).collect();
+        let prev = counters(&first);
         let next = SAMPLE.replace(",500,60,", ",800,60,").replace(",400,40,", ",5,1,");
         let d = deltas(&prev, &parse(&next));
         assert_eq!(d, vec![(812, "Google Chrome H".to_string(), 300, 0), (812, "Google Chrome H".to_string(), 5, 1)]);

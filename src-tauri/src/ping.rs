@@ -36,21 +36,22 @@ pub struct Target {
     cap: usize,
 }
 
+fn push_capped<T>(q: &mut VecDeque<T>, cap: usize, v: T) {
+    if q.len() == cap {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
 impl Target {
     fn new(host: String, cap: usize) -> Self {
         Self { host, window: VecDeque::with_capacity(cap), burst: VecDeque::new(), via_tcp: false, cap }
     }
     fn push(&mut self, v: Option<f32>) {
-        if self.window.len() == self.cap {
-            self.window.pop_front();
-        }
-        self.window.push_back(v);
+        push_capped(&mut self.window, self.cap, v);
     }
     fn push_burst(&mut self, ok: bool) {
-        if self.burst.len() == self.cap {
-            self.burst.pop_front();
-        }
-        self.burst.push_back(ok);
+        push_capped(&mut self.burst, self.cap, ok);
     }
 }
 
