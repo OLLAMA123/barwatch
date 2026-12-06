@@ -6,8 +6,12 @@ use crate::{app::AppState, bar, ping::lock, rpc};
 use serde_json::Value;
 use std::{
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
     thread,
+    time::Duration,
 };
 use tauri::{AppHandle, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -73,7 +77,7 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
             *lock(&st.ui_req) = None;
         }
     }
-    let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
+    let slot = pid_slot(&st, kind);
     if let Some(pid) = lock(slot).take() {
         terminate(pid);
         if kind == "popover" {
@@ -94,8 +98,7 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
         cmd.arg("--focus").arg(f);
     }
     if kind == "popover" {
-        let cfg = lock(&st.cfg);
-        cmd.arg("--material").arg(&cfg.material).arg("--keep").arg(cfg.ui_keep_s.to_string());
+        cmd.arg("--keep").arg(lock(&st.cfg).ui_keep_s.to_string());
     }
     if let Some(r) = anchor.or_else(|| bar::anchor(&lock(&st.bar))) {
         let [x, y, w, h] = anchor_arr(r);
@@ -114,8 +117,7 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
         if !(kind == "popover" && st.pop_hidden.swap(false, Relaxed)) {
             st.ui_open.fetch_sub(1, Relaxed);
         }
-        let slot = if kind == "popover" { &st.pop_pid } else { &st.set_pid };
-        let mut g = lock(slot);
+        let mut g = lock(pid_slot(&st, kind));
         if *g == Some(pid) {
             *g = None;
         }
@@ -127,6 +129,14 @@ fn open_with(app: &AppHandle, kind: &'static str, anchor: Option<Rect>, welcome:
         st.trim_in.store(3, Relaxed);
         st.wake();
     });
+}
+
+fn pid_slot<'a>(st: &'a AppState, kind: &str) -> &'a Mutex<Option<u32>> {
+    if kind == "popover" {
+        &st.pop_pid
+    } else {
+        &st.set_pid
+    }
 }
 
 fn terminate(pid: u32) {
@@ -192,18 +202,31 @@ fn dismiss(w: &tauri::WebviewWindow) {
     let _ = w.eval("window.__hidden=true");
     tauri::async_runtime::spawn(async { rpc::call("ui_state", serde_json::json!({ "shown": false })).await });
     let gen = SHOWN_GEN.load(Relaxed);
-    let w2 = w.clone();
-    let _ = thread::Builder::new().name("bw-keep".into()).stack_size(64 * 1024).spawn(move || {
-        thread::sleep(std::time::Duration::from_secs(keep));
+    later(w, "bw-keep", Duration::from_secs(keep), move |w| {
         if SHOWN_GEN.load(Relaxed) == gen {
-            let w3 = w2.clone();
-            let _ = w2.run_on_main_thread(move || {
-                if SHOWN_GEN.load(Relaxed) == gen {
-                    let _ = w3.close();
-                }
-            });
+            let _ = w.close();
         }
     });
+}
+
+/// A small detached thread: the UI process keeps a few short-lived ones.
+fn spawn_small(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = thread::Builder::new().name(name.into()).stack_size(64 * 1024).spawn(f);
+}
+
+/// After `delay`, runs `f` on the main thread.
+fn later(w: &tauri::WebviewWindow, name: &str, delay: Duration, f: impl FnOnce(tauri::WebviewWindow) + Send + 'static) {
+    let w = w.clone();
+    spawn_small(name, move || {
+        thread::sleep(delay);
+        let w2 = w.clone();
+        let _ = w.run_on_main_thread(move || f(w2));
+    });
+}
+
+/// Module ids are short lowercase words; anything else never reaches the page script.
+fn valid_focus(f: &str) -> bool {
+    (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 /// Puts the dashboard under its status item, kept on the monitor.
@@ -235,7 +258,7 @@ fn listen_for_reopen(app: tauri::AppHandle) {
         }
         let req = tauri::async_runtime::block_on(rpc::call("ui_take", Value::Null)).ok();
         let (anchor, focus) = req.and_then(|v| serde_json::from_value::<Option<Reopen>>(v).ok().flatten()).unwrap_or((None, None));
-        let focus = focus.filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())).unwrap_or_default();
+        let focus = focus.filter(|f| valid_focus(f)).unwrap_or_default();
         let a = app.clone();
         let _ = app.run_on_main_thread(move || {
             let Some(w) = a.get_webview_window("popover") else { return };
@@ -247,12 +270,7 @@ fn listen_for_reopen(app: tauri::AppHandle) {
             tauri::async_runtime::spawn(async { rpc::call("ui_state", serde_json::json!({ "shown": true })).await });
             // The page refreshes, then shows the window (popover_ready); the timer is a fallback.
             let _ = w.eval(format!("window.__reopen && window.__reopen('{focus}')"));
-            let w2 = w.clone();
-            let _ = thread::Builder::new().name("bw-show".into()).stack_size(64 * 1024).spawn(move || {
-                thread::sleep(std::time::Duration::from_millis(400));
-                let w3 = w2.clone();
-                let _ = w2.run_on_main_thread(move || popover_ready(w3));
-            });
+            later(&w, "bw-show", Duration::from_millis(400), popover_ready);
         });
     });
 }
@@ -269,27 +287,16 @@ fn popover_ready(w: tauri::WebviewWindow) {
     #[cfg(target_os = "macos")]
     {
         // The shadow follows the drawn shape, so refresh it once the first frame is on screen.
-        let w2 = w.clone();
-        let _ = thread::Builder::new().name("bw-shadow".into()).stack_size(64 * 1024).spawn(move || {
-            thread::sleep(std::time::Duration::from_millis(120));
-            let w3 = w2.clone();
-            let _ = w2.run_on_main_thread(move || invalidate_shadow(&w3));
-        });
+        later(&w, "bw-shadow", Duration::from_millis(120), |w| invalidate_shadow(&w));
     }
 }
 
 /// Corner radius of the dashboard panel; the page's `.app` uses the same value.
 const POP_RADIUS: f64 = 26.0;
 
-/// The dashboard is always opaque: Liquid Glass and the frosted blur were removed in 0.9
-/// (about 200 MB more graphics memory while open). Old settings asking for them get this.
-fn effective_material(_: &str) -> &'static str {
-    "solid"
-}
-
 /// Clear window with a shadow; the opaque page draws the rounded panel.
 #[cfg(target_os = "macos")]
-fn apply_material(w: &tauri::WebviewWindow, _: &'static str, radius: f64) -> &'static str {
+fn apply_material(w: &tauri::WebviewWindow, radius: f64) {
     use objc2::{
         class, msg_send,
         runtime::{AnyObject, Bool},
@@ -305,7 +312,6 @@ fn apply_material(w: &tauri::WebviewWindow, _: &'static str, radius: f64) -> &'s
         }
     }
     round_corners(w, radius);
-    "solid"
 }
 
 /// Opaque page, rounded window: a clear window whose layer-backed content view clips to a rounded
@@ -333,9 +339,7 @@ fn round_corners(w: &tauri::WebviewWindow, radius: f64) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_material(_: &tauri::WebviewWindow, _: &'static str, _: f64) -> &'static str {
-    "solid"
-}
+fn apply_material(_: &tauri::WebviewWindow, _: f64) {}
 
 #[cfg(target_os = "macos")]
 fn invalidate_shadow(w: &tauri::WebviewWindow) {
@@ -353,16 +357,14 @@ pub fn popover_x(anchor_x: f64, anchor_w: f64, win_w: f64, mon_x: f64, mon_w: f6
     (anchor_x + anchor_w / 2.0 - win_w / 2.0).clamp(mon_x + margin, (mon_x + mon_w - win_w - margin).max(mon_x + margin))
 }
 
-pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Option<&str>, material: &str, keep_s: u64) {
+pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Option<&str>, keep_s: u64) {
     KEEP_S.store(keep_s.min(120), Relaxed);
-    let material = effective_material(material);
-    // Module ids are short lowercase words; anything else never reaches the page script.
-    let focus = focus.filter(|f| (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_lowercase())).map(str::to_owned);
+    let focus = focus.filter(|f| valid_focus(f)).map(str::to_owned);
     // Never outlive the tray process (it may be killed without a chance to clean up).
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
-    let _ = thread::Builder::new().name("bw-watchdog".into()).stack_size(64 * 1024).spawn(move || loop {
-        thread::sleep(std::time::Duration::from_secs(2));
+    spawn_small("bw-watchdog", move || loop {
+        thread::sleep(Duration::from_secs(2));
         // SAFETY: as above.
         if unsafe { libc::getppid() } != parent {
             std::process::exit(0);
@@ -379,7 +381,8 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                 "window.__VIEW='{label}';{}{}{}",
                 if welcome { "window.__WELCOME=true;" } else { "" },
                 focus.as_deref().map(|f| format!("window.__FOCUS='{f}';")).unwrap_or_default(),
-                if popover { format!("window.__MATERIAL='{material}';") } else { String::new() }
+                // Always opaque: Liquid Glass and the frosted blur were removed in 0.9 (about 200 MB more graphics memory while open).
+                if popover { "window.__MATERIAL='solid';" } else { "" }
             );
             let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())).initialization_script(&script);
             let w = if popover {
@@ -388,7 +391,6 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                     .inner_size(POP_W, POP_H)
                     .resizable(false)
                     .decorations(false)
-                    .transparent(material != "solid")
                     .always_on_top(true)
                     .skip_taskbar(true)
                     .visible(false)
@@ -405,11 +407,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
             };
             if popover {
                 listen_for_reopen(app.handle().clone());
-                let applied = apply_material(&w, material, POP_RADIUS);
-                if applied != material {
-                    // The native material could not be set up: let the page paint its own panel.
-                    let _ = w.eval(format!("window.__MATERIAL='{applied}';document.documentElement.dataset.m='{applied}'"));
-                }
+                apply_material(&w, POP_RADIUS);
                 if let Some(a) = anchor {
                     place(&w, a);
                 }
@@ -421,12 +419,7 @@ pub fn run_child(kind: &str, anchor: Option<[f64; 4]>, welcome: bool, focus: Opt
                     }
                 });
                 // The page shows the window once it has drawn; if it never does (script error), show it anyway.
-                let w3 = w.clone();
-                let _ = thread::Builder::new().name("bw-show".into()).stack_size(64 * 1024).spawn(move || {
-                    thread::sleep(std::time::Duration::from_millis(2000));
-                    let w4 = w3.clone();
-                    let _ = w3.run_on_main_thread(move || popover_ready(w4));
-                });
+                later(&w, "bw-show", Duration::from_millis(2000), popover_ready);
             } else {
                 let _ = w.set_focus();
             }
