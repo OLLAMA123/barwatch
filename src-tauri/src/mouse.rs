@@ -148,6 +148,8 @@ mod imp {
             let p = NSEvent::mouseLocation();
             let (zs, p) = (zones(mtm), (p.x, p.y));
             let kind = ev.r#type();
+            // Quartz y grows downwards from the top of the main display.
+            let main_h = || zs.iter().find(|z| z.x == 0.0 && z.y == 0.0).map_or(0.0, |z| z.h);
             if kind == NSEventType::MouseMoved {
                 let inside = zs.iter().any(|z| in_trigger_zone(p, z, 0.45));
                 if INSIDE.with(|i| i.replace(inside)) != inside {
@@ -157,13 +159,10 @@ mod imp {
                 if kind == NSEventType::OtherMouseDown && ev.buttonNumber() == 2 {
                     on_event(Event::MiddleClick);
                 } else if kind == NSEventType::LeftMouseDown {
-                    // Quartz y grows downwards from the top of the main display.
-                    let main_h = zs.iter().find(|z| z.x == 0.0 && z.y == 0.0).map_or(0.0, |z| z.h);
-                    on_event(Event::BarClick(p.0, main_h - p.1));
+                    on_event(Event::BarClick(p.0, main_h() - p.1));
                 }
             } else if kind != NSEventType::OtherMouseDown && zs.iter().any(|z| below_bar(p, z)) {
-                let main_h = zs.iter().find(|z| z.x == 0.0 && z.y == 0.0).map_or(0.0, |z| z.h);
-                on_event(Event::ClickAway(p.0, main_h - p.1));
+                on_event(Event::ClickAway(p.0, main_h() - p.1));
             }
         });
         let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
