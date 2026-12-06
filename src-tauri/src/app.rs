@@ -1361,7 +1361,11 @@ fn on_menu(app: &AppHandle, id: &str) {
     match id {
         "open" => ui::open(app, "popover", None),
         "settings" => ui::open(app, "settings", None),
-        "pause" => set_paused(app, !lock(&st.cfg).paused),
+        "pause" => {
+            // Read first: a guard in the call's arguments would still be held when set_paused locks.
+            let on = !lock(&st.cfg).paused;
+            set_paused(app, on);
+        }
         "numbers" => {
             let on = update_cfg(&st, |c| {
                 c.bar_text_only = !c.bar_text_only;
