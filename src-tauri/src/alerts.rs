@@ -103,7 +103,11 @@ impl Engine {
         }
         if cfg.outage {
             match outage {
-                Some(Event::Started) => push(self, "outage", "Network is down", "No host answers any more.".into()),
+                Some(Event::Started) => {
+                    // Each "down" gets its "back": a flapping network otherwise only heard "down".
+                    self.fired.remove("outage_end");
+                    push(self, "outage", "Network is down", "No host answers any more.".into())
+                }
                 Some(Event::Ended { secs }) => {
                     self.fired.remove("outage");
                     push(self, "outage_end", "Network is back", format!("The outage lasted {secs} s."));
@@ -195,6 +199,9 @@ mod tests {
         assert_eq!(e.evaluate(10, &cfg, &s, &v, Some(&Event::Started))[0].key, "outage");
         // the end notice must not be swallowed by the start's cooldown
         assert_eq!(e.evaluate(20, &cfg, &s, &v, Some(&Event::Ended { secs: 10 }))[0].key, "outage_end");
+        // a second outage inside the cooldown still says both
+        assert_eq!(e.evaluate(25, &cfg, &s, &v, Some(&Event::Started))[0].key, "outage");
+        assert_eq!(e.evaluate(28, &cfg, &s, &v, Some(&Event::Ended { secs: 3 }))[0].key, "outage_end");
         let portal = ping::View { captive: ping::Captive { state: "portal".into(), url: None }, ..Default::default() };
         assert_eq!(e.evaluate(30, &cfg, &s, &portal, None)[0].key, "captive");
         assert!(e.evaluate(31, &cfg, &s, &portal, None).is_empty()); // edge-triggered

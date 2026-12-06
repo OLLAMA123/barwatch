@@ -66,7 +66,6 @@
 @media (prefers-reduced-transparency: reduce) {
   :root { --tint: #f1f2f8; --glass: #ffffff; --glass-solid: #ffffff; --lens: #ffffff; }
   @media (prefers-color-scheme: dark) { :root { --tint: #202026; --glass: #2e2e35; --glass-solid: #34343c; --lens: #4a4a54; } }
-  .card, .ft, .status, .group, .side { }
 }
 * { box-sizing: border-box; }
 html, body {
@@ -77,7 +76,6 @@ body.solid { background: var(--bg); }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.num { font-variant-numeric: tabular-nums; }
 .mut { color: var(--fg2); }
 .small { font-size: 11.5px; }
 svg.ic { width: 1em; height: 1em; flex: none; }
@@ -139,11 +137,10 @@ html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var
 
 /* ---------- cards ---------- */
 .card { background: var(--glass); border-radius: var(--r); padding: 15px 16px; box-shadow: var(--rim), var(--lift); }
-.card[hidden] { display: none; }
 .ch { display: flex; align-items: center; gap: 8px; margin-bottom: 11px; }
 .ib { width: 22px; height: 22px; display: grid; place-items: center; flex: none; color: var(--accent); font-size: 17px; background: none; box-shadow: none; }
 .ct { font-size: 13.5px; font-weight: 650; letter-spacing: -.006em; }
-.ch .grow { flex: 1; }
+.ch .grow, .viewbar .grow, .modrow .grow, .approw .grow, .achip .grow, .applist .approw .grow { flex: 1; min-width: 0; }
 .cv { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .cv.mut { font-weight: 500; }
 .hero { display: grid; grid-template-columns: 96px 1fr; gap: 16px; align-items: center; }
@@ -191,7 +188,7 @@ html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var
 .kv span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }
 .list { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; font-size: 12.5px; }
 .list .li { display: flex; justify-content: space-between; gap: 12px; }
-.list .li > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list .li > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list .li > span:last-child { color: var(--fg2); font-variant-numeric: tabular-nums; flex: none; }
 .vol + .vol { margin-top: 11px; }
 .vol .top { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 12.5px; }
@@ -290,12 +287,10 @@ body.settings-body { background: var(--bg); }
 .mods2 { display: flex; flex-direction: column; gap: 2px; }
 .modrow, .approw { display: flex; align-items: center; gap: 10px; padding: 5px 0; }
 .modrow.off { opacity: .5; }
-.modrow .grow, .approw .grow { flex: 1; min-width: 0; }
 .modrow input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); }
 .modrow select, .approw select { max-width: 136px; }
 .mods { display: flex; flex-wrap: wrap; gap: 6px; }
 .mods label { display: inline-flex; gap: 6px; align-items: center; padding: 5px 12px; border-radius: 99px; background: var(--glass-solid); box-shadow: var(--rim), 0 1px 3px rgba(0, 0, 0, .06); cursor: pointer; font-size: 12.5px; }
-.apps { max-height: 250px; overflow-y: auto; display: flex; flex-direction: column; }
 .cli { margin: 0 0 12px; padding: 11px 13px; border-radius: 16px; background: var(--well); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .08), inset 0 0 0 .5px var(--edge); font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
 .hero-card { display: block; padding: 18px 20px; margin: 0 0 16px; border-radius: 24px; background: var(--glass); box-shadow: var(--rim), var(--lift); }
 .hero-card h2 { margin: 0 0 4px; font-size: 18px; letter-spacing: -.01em; }
@@ -306,7 +301,6 @@ body.settings-body { background: var(--bg); }
 .saved.on { opacity: 1; transform: none; }
 
 /* ---------- small helpers ---------- */
-.list .li > span:first-child { flex: 1; min-width: 0; }
 .list .li.copy { cursor: pointer; }
 .list .li.copy:hover > span { color: var(--accent); }
 .li .qb { opacity: 0; padding: 1px 9px; font-size: 11px; transition: opacity .15s; }
@@ -328,12 +322,12 @@ body.settings-body { background: var(--bg); }
 .achip { display: flex; align-items: center; gap: 7px; padding: 4px 4px 4px 6px; border-radius: 9px; background: var(--glass-solid); box-shadow: var(--rim), 0 1px 2px rgba(0, 0, 0, .06); font-size: 12.5px; cursor: grab; user-select: none; }
 .achip:focus-visible { outline: 2px solid var(--accent); }
 .achip.drag { opacity: .45; }
-.achip .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.achip .grow { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .achip .btn.mini { padding: 0 7px; min-height: 20px; }
 input.find { width: 100%; margin-top: 10px; }
 .list.applist button.approw { display: flex; flex-direction: row; justify-content: flex-start; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; padding: 4px 2px; border-radius: 7px; color: inherit; font: inherit; cursor: pointer; }
 .applist .approw:hover, .applist .approw:focus-visible { background: rgba(127,127,127,.12); }
-.applist .approw .grow { color: var(--fg); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.applist .approw .grow { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag { font-size: 11px; padding: 1px 7px; border-radius: 99px; background: rgba(127,127,127,.16); color: var(--fg2); flex: none; }
 .tag.visible { background: rgba(52,199,89,.16); }
 .tag.always { background: rgba(255,69,58,.14); }
@@ -348,7 +342,6 @@ input.find { width: 100%; margin-top: 10px; }
 
 /* ---------- simple view: just the numbers ---------- */
 .viewbar { display: flex; align-items: center; gap: 8px; margin-bottom: -2px; }
-.viewbar .grow { flex: 1; }
 .viewbar .link { padding: 0 4px; }
 .vseg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 99px; background: var(--well); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .10), inset 0 0 0 .5px var(--edge); }
 .vseg button { border: 0; padding: 4px 13px; border-radius: 99px; background: none; font-size: 12px; font-weight: 600; color: var(--fg2); }

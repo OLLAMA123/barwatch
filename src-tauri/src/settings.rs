@@ -111,19 +111,13 @@ impl AwakeSettings {
         self.battery_above = self.battery_above.min(100);
         self.cpu_above = self.cpu_above.min(100);
         self.default_minutes = self.default_minutes.min(1440);
-        if !END_ACTIONS.contains(&self.end_action.as_str()) {
-            self.end_action = "none".into();
-        }
+        one_of(&mut self.end_action, &END_ACTIONS, "none");
         self.max_temp_c = if self.max_temp_c == 0 { 0 } else { self.max_temp_c.clamp(50, 110) };
         self.net_kbps = self.net_kbps.min(1_000_000);
         self.agent_idle_min = self.agent_idle_min.clamp(1, 30);
-        if !END_ACTIONS.contains(&self.agent_end_action.as_str()) {
-            self.agent_end_action = "none".into();
-        }
+        one_of(&mut self.agent_end_action, &END_ACTIONS, "none");
         for list in [&mut self.apps, &mut self.wifi, &mut self.agent_names] {
-            for s in list.iter_mut() {
-                *s = s.trim().chars().take(60).collect();
-            }
+            list.iter_mut().for_each(|s| clip(s, 60));
             list.retain(|s| !s.is_empty());
             dedupe(list);
             list.truncate(20);
@@ -195,16 +189,12 @@ impl Default for LidSettings {
 
 impl LidSettings {
     pub fn sanitize(&mut self) {
-        if !LID_ACTIONS.contains(&self.action.as_str()) {
-            self.action = "poweroff".into();
-        }
+        one_of(&mut self.action, &LID_ACTIONS, "poweroff");
         self.delay_s = self.delay_s.min(60);
-        if !LID_WHEN.contains(&self.when.as_str()) {
-            self.when = "any".into();
-        }
-        self.hook = self.hook.trim().chars().take(1024).collect();
+        one_of(&mut self.when, &LID_WHEN, "any");
+        clip(&mut self.hook, 1024);
         self.hook_timeout_s = self.hook_timeout_s.clamp(1, 30);
-        self.page_url = self.page_url.trim().chars().take(2048).collect();
+        clip(&mut self.page_url, 2048);
         self.page_secs = self.page_secs.clamp(5, 120);
     }
 }
@@ -380,7 +370,8 @@ impl Default for Settings {
     }
 }
 
-fn plain_host(raw: &str) -> Option<String> {
+/// Accepts `host`, `host:port`, `scheme://host/path`, IPv4 and bare IPv6; returns the bare host.
+pub fn normalize_host(raw: &str) -> Option<String> {
     let mut h = raw.trim();
     if let Some(i) = h.find("://") {
         h = &h[i + 3..];
@@ -401,11 +392,6 @@ fn plain_host(raw: &str) -> Option<String> {
     ok.then(|| h.to_ascii_lowercase())
 }
 
-/// Accepts `host`, `host:port`, `scheme://host/path`, IPv4 and bare IPv6; returns the bare host.
-pub fn normalize_host(raw: &str) -> Option<String> {
-    plain_host(raw)
-}
-
 /// `http(s)://host[:port]/path` with a lowercased scheme and host and a path free of anything a
 /// URL may not hold. `None` for anything else.
 fn normalize_url(raw: &str) -> Option<String> {
@@ -417,7 +403,7 @@ fn normalize_url(raw: &str) -> Option<String> {
         Some((h, p)) if !h.contains(':') => (h, Some(p.parse::<u16>().ok().filter(|p| *p > 0)?)),
         _ => (hostport, None),
     };
-    let host = plain_host(host).filter(|h| !h.contains(':'))?;
+    let host = normalize_host(host).filter(|h| !h.contains(':'))?;
     let ok_path = path.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '<' | '>' | '`' | '{' | '}' | '|' | '^'));
     let url = format!("{scheme}{host}{}/{path}", port.map(|p| format!(":{p}")).unwrap_or_default());
     (ok_path && url.len() <= 300).then_some(url)
@@ -430,12 +416,11 @@ pub fn normalize_target(raw: &str) -> Option<String> {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return normalize_url(raw.trim());
     }
-    let t = raw.trim().to_ascii_lowercase();
-    let Some(rest) = t.strip_prefix("tcp:") else { return plain_host(&t) };
+    let Some(rest) = lower.strip_prefix("tcp:") else { return normalize_host(&lower) };
     let rest = rest.trim_start_matches('/');
     let (host, port) = rest.rsplit_once(':')?;
     let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
-    let host = plain_host(host).filter(|h| !h.contains(':'))?;
+    let host = normalize_host(host).filter(|h| !h.contains(':'))?;
     Some(format!("tcp:{host}:{port}"))
 }
 
@@ -462,6 +447,18 @@ fn valid_bundle_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// Resets `s` to `default` unless it is one of `allowed`.
+fn one_of(s: &mut String, allowed: &[&str], default: &str) {
+    if !allowed.contains(&s.as_str()) {
+        *s = default.into();
+    }
+}
+
+/// Trims `s` and keeps its first `max` characters.
+fn clip(s: &mut String, max: usize) {
+    *s = s.trim().chars().take(max).collect();
+}
+
 fn dedupe(v: &mut Vec<String>) {
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.clone()));
@@ -471,14 +468,10 @@ impl Settings {
     pub fn sanitize(&mut self) {
         self.bar.retain(|m| valid_module(m));
         dedupe(&mut self.bar);
-        if self.bar_mode != "single" {
-            self.bar_mode = "items".into();
-        }
+        one_of(&mut self.bar_mode, &["items", "single"], "items");
         self.awake.sanitize();
         self.lid.sanitize();
-        if !MATERIALS.contains(&self.material.as_str()) {
-            self.material = "solid".into();
-        }
+        one_of(&mut self.material, &MATERIALS, "solid");
         self.widgets.retain(|m, s| MODULES.contains(&m.as_str()) && STYLES.contains(&s.as_str()) && s != "auto");
         self.bar_interval_s = self.bar_interval_s.clamp(1, 60);
         self.ui_keep_s = self.ui_keep_s.min(120);
@@ -486,9 +479,7 @@ impl Settings {
         self.ping_interval_s = self.ping_interval_s.clamp(1, 60);
         self.ping_warn_ms = self.ping_warn_ms.clamp(10, 5000);
         self.loss_window = self.loss_window.clamp(10, 500);
-        if self.loss_mode != "active" {
-            self.loss_mode = "passive".into();
-        }
+        one_of(&mut self.loss_mode, &["passive", "active"], "passive");
         self.active_interval_s = self.active_interval_s.clamp(5, 600);
         self.active_burst = self.active_burst.clamp(2, 20);
         self.ping_hosts = self.ping_hosts.iter().filter_map(|h| normalize_target(h)).collect();
@@ -497,7 +488,7 @@ impl Settings {
         if self.ping_hosts.is_empty() {
             self.ping_hosts = Settings::default().ping_hosts;
         }
-        self.clocks.iter_mut().for_each(|z| *z = z.trim().to_string());
+        self.clocks.iter_mut().for_each(|z| clip(z, usize::MAX));
         self.clocks.retain(|z| {
             !z.is_empty() && z.len() <= 64 && z.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
         });
@@ -517,9 +508,7 @@ impl Settings {
         let h = &mut self.hide;
         h.auto_rehide_s = h.auto_rehide_s.min(3600);
         h.hover_delay_ms = h.hover_delay_ms.clamp(100, 2000);
-        if !CHEVRON_STYLES.contains(&h.chevron_style.as_str()) {
-            h.chevron_style = "chevron".into();
-        }
+        one_of(&mut h.chevron_style, &CHEVRON_STYLES, "chevron");
         h.system_items.retain(|i| (0..=8).contains(i));
         h.system_items.sort_unstable();
         h.system_items.dedup();

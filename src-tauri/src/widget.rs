@@ -74,49 +74,69 @@ pub enum Part {
 
 // ------------------------------------------------------------------ fonts and text
 
-struct Fonts {
-    label: Retained<NSFont>,
-    value: Retained<NSFont>,
-    single: Retained<NSFont>,
-    row: Retained<NSFont>,
+/// A font with its text attributes, built once: AppKit attribute dictionaries are costly to make
+/// and every measured or drawn string used to build its own.
+struct Style {
+    font: Retained<NSFont>,
+    attrs: Retained<NSDictionary<NSString, AnyObject>>,
+    kern: f64,
 }
+
+impl Style {
+    fn new(font: Retained<NSFont>, kern: f64) -> Self {
+        let black = NSColor::blackColor();
+        let num = NSNumber::new_f64(kern);
+        // SAFETY: the keys are AppKit's attribute-name constants and the values are the matching types.
+        let attrs = unsafe {
+            NSDictionary::from_slices(
+                &[NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName],
+                &[font.as_ref(), (*black).as_ref(), (*num).as_ref()],
+            )
+        };
+        Self { font, attrs, kern }
+    }
+
+    fn cap(&self) -> f64 {
+        self.font.capHeight()
+    }
+
+    fn width(&self, s: &str) -> f64 {
+        // SAFETY: plain measurement call.
+        unsafe { NSString::from_str(s).sizeWithAttributes(Some(&self.attrs)).width + self.kern }
+    }
+
+    /// Draws `s` with its baseline at `baseline` (pixels from the bottom) and left edge at `x`.
+    fn draw(&self, s: &str, x: f64, baseline: f64) {
+        // `drawAtPoint` puts the bottom of the line box (descender included) at the point.
+        let origin = NSPoint::new(x, baseline + self.font.descender());
+        // SAFETY: drawing into the current bitmap context set up by `render`.
+        unsafe { NSString::from_str(s).drawAtPoint_withAttributes(origin, Some(&self.attrs)) };
+    }
+}
+
+struct Fonts {
+    label: Style,
+    value: Style,
+    single: Style,
+    row: Style,
+}
+
+const LABEL_KERN: f64 = 0.55 * S;
 
 fn fonts() -> Fonts {
     // SAFETY: reading AppKit's global weight constants.
     let (semibold, medium) = unsafe { (NSFontWeightSemibold, NSFontWeightMedium) };
     Fonts {
-        label: NSFont::systemFontOfSize_weight(6.6 * S, semibold),
-        value: NSFont::monospacedDigitSystemFontOfSize_weight(10.6 * S, semibold),
-        single: NSFont::monospacedDigitSystemFontOfSize_weight(11.2 * S, semibold),
-        row: NSFont::monospacedDigitSystemFontOfSize_weight(8.7 * S, medium),
+        label: Style::new(NSFont::systemFontOfSize_weight(6.6 * S, semibold), LABEL_KERN),
+        value: Style::new(NSFont::monospacedDigitSystemFontOfSize_weight(10.6 * S, semibold), 0.0),
+        single: Style::new(NSFont::monospacedDigitSystemFontOfSize_weight(11.2 * S, semibold), 0.0),
+        row: Style::new(NSFont::monospacedDigitSystemFontOfSize_weight(8.7 * S, medium), 0.0),
     }
 }
 
-const LABEL_KERN: f64 = 0.55 * S;
-
-fn attrs(font: &NSFont, kern: f64) -> Retained<NSDictionary<NSString, AnyObject>> {
-    let black = NSColor::blackColor();
-    let kern = NSNumber::new_f64(kern);
-    // SAFETY: the keys are AppKit's attribute-name constants and the values are the matching types.
-    unsafe {
-        NSDictionary::from_slices(
-            &[NSFontAttributeName, NSForegroundColorAttributeName, NSKernAttributeName],
-            &[font.as_ref(), (*black).as_ref(), (*kern).as_ref()],
-        )
-    }
-}
-
-fn text_w(s: &str, font: &NSFont, kern: f64) -> f64 {
-    // SAFETY: plain measurement call.
-    unsafe { NSString::from_str(s).sizeWithAttributes(Some(&attrs(font, kern))).width + kern }
-}
-
-/// Draws `s` with its baseline at `baseline` (pixels from the bottom) and left edge at `x`.
-fn text(s: &str, x: f64, baseline: f64, font: &NSFont, kern: f64) {
-    // `drawAtPoint` puts the bottom of the line box (descender included) at the point.
-    let origin = NSPoint::new(x, baseline + font.descender());
-    // SAFETY: drawing into the current bitmap context set up by `render`.
-    unsafe { NSString::from_str(s).drawAtPoint_withAttributes(origin, Some(&attrs(font, kern))) };
+thread_local! {
+    // Widgets are drawn on the main thread only (AppKit); tests draw on their own threads.
+    static FONTS: Fonts = fonts();
 }
 
 // ------------------------------------------------------------------ shapes
@@ -175,13 +195,11 @@ fn newest(vals: &[f32], n: usize) -> &[f32] {
 
 fn part_width(p: &Part, f: &Fonts) -> f64 {
     match p {
-        Part::Mini { label, value, reserve } => {
-            text_w(label, &f.label, LABEL_KERN).max(text_w(value, &f.value, 0.0)).max(text_w(reserve, &f.value, 0.0)).ceil()
-        }
-        Part::Value { text, reserve } => text_w(text, &f.single, 0.0).max(text_w(reserve, &f.single, 0.0)).ceil(),
+        Part::Mini { label, value, reserve } => f.label.width(label).max(f.value.width(value)).max(f.value.width(reserve)).ceil(),
+        Part::Value { text, reserve } => f.single.width(text).max(f.single.width(reserve)).ceil(),
         Part::Rows { up, down } => {
-            let arrow = text_w("↓", &f.row, 0.0);
-            (arrow + 2.0 * S + text_w(up, &f.row, 0.0).max(text_w(down, &f.row, 0.0)).max(text_w("999M", &f.row, 0.0))).ceil()
+            let arrow = f.row.width("↓");
+            (arrow + 2.0 * S + f.row.width(up).max(f.row.width(down)).max(f.row.width("999M"))).ceil()
         }
         Part::Bars { .. } | Part::Line { .. } | Part::Capsule(_) => CHART_W,
         Part::Ring(_) => 15.0 * S,
@@ -196,18 +214,18 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
     let mid = H as f64 / 2.0;
     match p {
         Part::Mini { label, value, .. } => {
-            let (cap_l, cap_v) = (f.label.capHeight(), f.value.capHeight());
-            text(label, x, H as f64 - 3.0 * S / 2.0 - cap_l, &f.label, LABEL_KERN);
-            text(value, x, 4.0 + 0.0 * cap_v, &f.value, 0.0);
+            let (cap_l, cap_v) = (f.label.cap(), f.value.cap());
+            f.label.draw(label, x, H as f64 - 3.0 * S / 2.0 - cap_l);
+            f.value.draw(value, x, 4.0 + 0.0 * cap_v);
         }
-        Part::Value { text: t, .. } => text(t, x, (H as f64 - f.single.capHeight()) / 2.0, &f.single, 0.0),
+        Part::Value { text: t, .. } => f.single.draw(t, x, (H as f64 - f.single.cap()) / 2.0),
         Part::Rows { up, down } => {
-            let cap = f.row.capHeight();
-            let arrow_w = text_w("↓", &f.row, 0.0);
-            text("↑", x, H as f64 - 3.0 - cap, &f.row, 0.0);
-            text(up, x + arrow_w + 2.0 * S, H as f64 - 3.0 - cap, &f.row, 0.0);
-            text("↓", x, 3.5, &f.row, 0.0);
-            text(down, x + arrow_w + 2.0 * S, 3.5, &f.row, 0.0);
+            let cap = f.row.cap();
+            let arrow_w = f.row.width("↓");
+            f.row.draw("↑", x, H as f64 - 3.0 - cap);
+            f.row.draw(up, x + arrow_w + 2.0 * S, H as f64 - 3.0 - cap);
+            f.row.draw("↓", x, 3.5);
+            f.row.draw(down, x + arrow_w + 2.0 * S, 3.5);
         }
         Part::Bars { vals, max } => {
             let shown = newest(vals, COLS);
@@ -241,7 +259,7 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
         }
         Part::Ring(frac) => {
             let (cx, r, lw) = (x + 7.5 * S, 6.2 * S, 3.0);
-            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            let frac = level(*frac, 1.0);
             let track = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(NSPoint::new(cx - r, mid - r), NSSize::new(2.0 * r, 2.0 * r)));
             stroke(&track, lw, 0.26);
             if frac >= 0.995 {
@@ -260,14 +278,14 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
         }
         Part::Capsule(frac) => {
             let (h, y) = (4.6 * S, mid - 2.3 * S);
-            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            let frac = level(*frac, 1.0);
             fill_rrect(x, y, CHART_W, h, h / 2.0, 0.26);
             if frac > 0.0 {
                 fill_rrect(x, y, (CHART_W * frac).max(h), h, h / 2.0, 1.0);
             }
         }
         Part::Battery { frac, charging } => {
-            let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) as f64 } else { 0.0 };
+            let frac = level(*frac, 1.0);
             let (bw, bh) = (18.0 * S, 9.0 * S);
             let (bx, by) = (x + 0.6, mid - bh / 2.0);
             stroke(&rrect(bx + 0.6, by + 0.6, bw - 1.2, bh - 1.2, 2.6 * S / 2.0 + 1.0), 1.5, 0.9);
@@ -384,17 +402,15 @@ fn draw_part(p: &Part, x: f64, f: &Fonts) {
     }
 }
 
-/// An app's icon as a `px` × `px` PNG (for the layout editor). `icon` is an `NSImage`.
-pub fn icon_png(icon: &AnyObject, px: usize) -> Option<Vec<u8>> {
-    use objc2::msg_send;
-    // SAFETY: standard RGBA bitmap rep; the NSImage draw call and the PNG export are documented
-    // AppKit messages on live objects; the NSData bytes are copied before it is released.
+/// An empty 8-bit RGBA bitmap that owns its buffer.
+fn rgba_rep(w: usize, h: usize) -> Option<Retained<NSBitmapImageRep>> {
+    // SAFETY: standard RGBA bitmap, the buffer is allocated by AppKit.
     unsafe {
-        let rep = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut(),
-            px as isize,
-            px as isize,
+            w as isize,
+            h as isize,
             8,
             4,
             true,
@@ -402,7 +418,17 @@ pub fn icon_png(icon: &AnyObject, px: usize) -> Option<Vec<u8>> {
             NSDeviceRGBColorSpace,
             0,
             0,
-        )?;
+        )
+    }
+}
+
+/// An app's icon as a `px` × `px` PNG (for the layout editor). `icon` is an `NSImage`.
+pub fn icon_png(icon: &AnyObject, px: usize) -> Option<Vec<u8>> {
+    use objc2::msg_send;
+    // SAFETY: standard RGBA bitmap rep; the NSImage draw call and the PNG export are documented
+    // AppKit messages on live objects; the NSData bytes are copied before it is released.
+    unsafe {
+        let rep = rgba_rep(px, px)?;
         let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&ctx));
@@ -424,8 +450,11 @@ pub fn icon_png(icon: &AnyObject, px: usize) -> Option<Vec<u8>> {
 
 /// Lays the parts out left to right and draws them into one template image.
 pub fn compose(parts: &[Part]) -> Img {
-    let f = fonts();
-    let widths: Vec<f64> = parts.iter().map(|p| part_width(p, &f)).collect();
+    FONTS.with(|f| compose_with(parts, f))
+}
+
+fn compose_with(parts: &[Part], f: &Fonts) -> Img {
+    let widths: Vec<f64> = parts.iter().map(|p| part_width(p, f)).collect();
     let gaps = |i: usize| {
         if i == 0 {
             0.0
@@ -441,7 +470,7 @@ pub fn compose(parts: &[Part]) -> Img {
         let mut x = 0.0;
         for (i, p) in parts.iter().enumerate() {
             x += gaps(i);
-            draw_part(p, x, &f);
+            draw_part(p, x, f);
             x += widths[i];
         }
     })
@@ -454,22 +483,7 @@ pub fn to_nsimage(img: &Img) -> Option<Retained<NSImage>> {
     if img.rgba.len() != w * h * 4 {
         return None;
     }
-    // SAFETY: standard RGBA bitmap rep that owns its buffer.
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            w as isize,
-            h as isize,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            0,
-            0,
-        )
-    }?;
+    let rep = rgba_rep(w, h)?;
     let stride = rep.bytesPerRow() as usize;
     // SAFETY: `bitmapData` points at `stride * h` writable bytes owned by `rep`; each row copy
     // stays inside its row (`w * 4 <= stride`). The ink is black, so straight and premultiplied
@@ -491,22 +505,7 @@ pub fn to_nsimage(img: &Img) -> Option<Retained<NSImage>> {
 
 fn render(w: usize, draw: impl FnOnce(&NSGraphicsContext)) -> Img {
     let h = H as usize;
-    // SAFETY: standard RGBA bitmap; the buffer is owned by the rep and zeroed before drawing.
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            std::ptr::null_mut(),
-            w as isize,
-            h as isize,
-            8,
-            4,
-            true,
-            false,
-            NSDeviceRGBColorSpace,
-            0,
-            0,
-        )
-    };
+    let rep = rgba_rep(w, h);
     let Some(rep) = rep else { return Img { w: w as u32, h: H, rgba: vec![0; w * h * 4] } };
     let stride = rep.bytesPerRow() as usize;
     // SAFETY: `bitmapData` points at `stride * h` bytes owned by `rep`.
@@ -596,6 +595,44 @@ mod tests {
             let (a, b) =
                 (compose(&[Part::Glyph { style: s.into(), open: false }]), compose(&[Part::Glyph { style: s.into(), open: true }]));
             assert_ne!(a.rgba, b.rgba, "{s}");
+        }
+    }
+
+    /// `cargo test -- --ignored --nocapture bench_compose`: per-call time of `compose`.
+    #[test]
+    #[ignore]
+    fn bench_compose() {
+        let hist: Vec<f32> = (0..20).map(|i| 30.0 + i as f32).collect();
+        let cases: Vec<(&str, Vec<Part>)> = vec![
+            ("cpu bars", vec![mini("42%"), Part::Bars { vals: hist.clone(), max: 100.0 }]),
+            ("separator only", vec![Part::Separator]),
+            ("value text", vec![Part::Value { text: "42%".into(), reserve: "99%" }]),
+            ("bars only", vec![Part::Bars { vals: hist.clone(), max: 100.0 }]),
+            ("net rows", vec![Part::Rows { up: "30K".into(), down: "1.2M".into() }]),
+            (
+                "combined 3",
+                vec![
+                    mini("42%"),
+                    Part::Bars { vals: hist.clone(), max: 100.0 },
+                    Part::Separator,
+                    mini("63%"),
+                    Part::Capsule(0.6),
+                    Part::Separator,
+                    Part::Rows { up: "30K".into(), down: "1.2M".into() },
+                ],
+            ),
+        ];
+        for (name, parts) in &cases {
+            (0..50).for_each(|_| drop(compose(parts)));
+            let mut t: Vec<f64> = (0..500)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(compose(parts));
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            println!("compose {name}: mean {:.3} ms, median {:.3} ms", t.iter().sum::<f64>() / t.len() as f64, t[t.len() / 2]);
         }
     }
 

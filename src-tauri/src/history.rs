@@ -23,6 +23,10 @@ pub fn local_date(unix: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
 fn write_json<T: Serialize>(path: &Path, v: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -67,7 +71,7 @@ pub fn top_apps(apps: &BTreeMap<String, (u64, u64)>, n: usize) -> Vec<(String, u
 
 impl Usage {
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        load_json(path)
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
         write_json(path, self)
@@ -137,7 +141,7 @@ fn all_down(v: &ping::View) -> bool {
 
 impl Outages {
     pub fn load(path: &Path) -> Self {
-        let mut log: Vec<Outage> = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut log: Vec<Outage> = load_json(path);
         // An outage that was open when the app stopped has no known end: close it at its start.
         log.iter_mut().for_each(|o| o.end = o.end.or(Some(o.start)));
         Self { log }

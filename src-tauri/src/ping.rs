@@ -36,21 +36,22 @@ pub struct Target {
     cap: usize,
 }
 
+fn push_capped<T>(q: &mut VecDeque<T>, cap: usize, v: T) {
+    if q.len() == cap {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
+
 impl Target {
     fn new(host: String, cap: usize) -> Self {
         Self { host, window: VecDeque::with_capacity(cap), burst: VecDeque::new(), via_tcp: false, cap }
     }
     fn push(&mut self, v: Option<f32>) {
-        if self.window.len() == self.cap {
-            self.window.pop_front();
-        }
-        self.window.push_back(v);
+        push_capped(&mut self.window, self.cap, v);
     }
     fn push_burst(&mut self, ok: bool) {
-        if self.burst.len() == self.cap {
-            self.burst.pop_front();
-        }
-        self.burst.push_back(ok);
+        push_capped(&mut self.burst, self.cap, ok);
     }
 }
 
@@ -251,12 +252,14 @@ impl Prober {
             }
             Prober::Icmp { host, ident, pinger, seq, fails, tcp, since, port } => {
                 // On the fallback, stay on TCP and only now and then see whether ICMP is back.
+                let mut tcp_failed = false;
                 if *tcp {
                     *since += 1;
                     if *since % ICMP_RETRY_EVERY != 0 {
                         if let Some(r) = tcp_rtt(host, *port).await {
                             return Some(r);
                         }
+                        tcp_failed = true;
                     }
                 }
                 if pinger.is_none() {
@@ -276,7 +279,9 @@ impl Prober {
                 *fails += 1;
                 // ICMP silent: if TCP 443 answers, the host is up and only ICMP is blocked.
                 if *tcp || *fails >= FALLBACK_AFTER {
-                    let r = tcp_rtt(host, *port).await;
+                    // Not a second 1.5 s connect in one probe: it slowed sampling (and outage
+                    // detection) by half while a host on the fallback was down.
+                    let r = if tcp_failed { None } else { tcp_rtt(host, *port).await };
                     if r.is_some() && !*tcp {
                         (*tcp, *since) = (true, 0);
                     }

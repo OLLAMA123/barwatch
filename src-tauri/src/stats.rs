@@ -12,8 +12,7 @@ use std::{
     time::Instant,
 };
 use sysinfo::{
-    Components, CpuRefreshKind, DiskRefreshKind, Disks, Gpus, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate,
-    RefreshKind, System,
+    Components, CpuRefreshKind, DiskRefreshKind, Disks, Gpus, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System,
 };
 
 #[cfg(target_os = "macos")]
@@ -185,7 +184,7 @@ pub struct Want {
 
 pub struct Sampler {
     sys: System,
-    nets: Networks,
+    net_bytes: mach::NetBytes,
     disks: Disks,
     gpus: Option<Gpus>,
     host: String,
@@ -262,6 +261,53 @@ fn is_link_local(a: &std::net::IpAddr) -> bool {
     }
 }
 
+/// Interfaces with an address worth showing, read with `getifaddrs`.
+#[cfg(target_os = "macos")]
+fn ifaces() -> Vec<Iface> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut out: Vec<Iface> = vec![];
+    let mut head = std::ptr::null_mut();
+    // SAFETY: the list is only read until `freeifaddrs`; `sa_family` says which sockaddr each
+    // address is, and both are at least as large as the struct read.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut p = head;
+        while !p.is_null() {
+            let a = &*p;
+            p = a.ifa_next;
+            if a.ifa_addr.is_null() {
+                continue;
+            }
+            let ip = match (*a.ifa_addr).sa_family as libc::c_int {
+                libc::AF_INET => IpAddr::V4(Ipv4Addr::from(
+                    std::ptr::read_unaligned(a.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr.to_ne_bytes(),
+                )),
+                libc::AF_INET6 => {
+                    IpAddr::V6(Ipv6Addr::from(std::ptr::read_unaligned(a.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr))
+                }
+                _ => continue,
+            };
+            if ip.is_loopback() || is_link_local(&ip) {
+                continue;
+            }
+            let (name, ip) = (std::ffi::CStr::from_ptr(a.ifa_name).to_string_lossy(), ip.to_string());
+            match out.iter_mut().find(|i| i.name == name) {
+                Some(i) if i.ips.contains(&ip) => {}
+                Some(i) => i.ips.push(ip),
+                None => out.push(Iface { name: name.into_owned(), ips: vec![ip] }),
+            }
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+#[cfg(not(target_os = "macos"))]
+fn ifaces() -> Vec<Iface> {
+    vec![]
+}
+
 fn volumes(disks: &Disks) -> Vec<Vol> {
     let mut out: Vec<Vol> = vec![];
     for d in disks.iter() {
@@ -298,9 +344,12 @@ impl Sampler {
         let sys = System::new_with_specifics(kind).expect("sysinfo System");
         let mut disks = Disks::new().expect("sysinfo Disks");
         disks.refresh_specifics(true, DiskRefreshKind::nothing().with_storage().with_io_usage());
+        // Read once so the first tick counts from now, as sysinfo's own first read did.
+        let mut net_bytes = mach::NetBytes::default();
+        net_bytes.delta(counts_for_traffic);
         Self {
             sys,
-            nets: Networks::new_with_refreshed_list().expect("sysinfo Networks"),
+            net_bytes,
             disks,
             gpus: None,
             host: System::host_name().unwrap_or_default(),
@@ -341,7 +390,6 @@ impl Sampler {
         self.n += 1;
 
         self.sys.refresh_memory();
-        self.nets.refresh(true);
 
         // CPU from the Mach tick counters (total, user / system / idle, per core). sysinfo reads
         // the same counters again, so it only runs when they are not available yet.
@@ -359,13 +407,7 @@ impl Sampler {
             self.sys.refresh_cpu_usage();
         }
 
-        let (mut down, mut up) = (0u64, 0u64);
-        for (name, d) in &self.nets {
-            if counts_for_traffic(&name.to_string_lossy()) {
-                down += d.received();
-                up += d.transmitted();
-            }
-        }
+        let (down, up) = self.net_bytes.delta(counts_for_traffic);
         self.session = (self.session.0 + down, self.session.1 + up);
         let new_day = self.usage.add(&history::local_date(history::unix_now()), down, up);
         #[cfg(target_os = "macos")]
@@ -532,20 +574,7 @@ impl Sampler {
                 if self.load.cores.is_empty() { self.sys.cpus().iter().map(|c| c.usage()).collect() } else { self.load.cores.clone() };
             s.disks = self.vols.clone();
             s.wifi = crate::wifi::read();
-            s.ifaces = self
-                .nets
-                .iter()
-                .filter_map(|(name, d)| {
-                    let ips: Vec<String> = d
-                        .ip_networks()
-                        .iter()
-                        .map(|n| n.addr)
-                        .filter(|a| !a.is_loopback() && !is_link_local(a))
-                        .map(|a| a.to_string())
-                        .collect();
-                    (!ips.is_empty()).then(|| Iface { name: name.to_string_lossy().into_owned(), ips })
-                })
-                .collect();
+            s.ifaces = ifaces();
             if self.n % 5 == 1 {
                 s.bluetooth = iokit::bluetooth();
             }
@@ -691,6 +720,38 @@ mod tests {
         assert!(fp > 1 << 20, "footprint {fp}");
     }
 
+    /// Same interfaces and addresses sysinfo lists (order aside).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ifaces_match_sysinfo() {
+        let nets = sysinfo::Networks::new_with_refreshed_list().unwrap();
+        let mut theirs: Vec<(String, Vec<String>)> = nets
+            .iter()
+            .filter_map(|(n, d)| {
+                let mut ips: Vec<String> = d
+                    .ip_networks()
+                    .iter()
+                    .map(|n| n.addr)
+                    .filter(|a| !a.is_loopback() && !is_link_local(a))
+                    .map(|a| a.to_string())
+                    .collect();
+                ips.sort();
+                (!ips.is_empty()).then(|| (n.to_string_lossy().into_owned(), ips))
+            })
+            .collect();
+        let mut mine: Vec<(String, Vec<String>)> = ifaces()
+            .into_iter()
+            .map(|i| {
+                let mut ips = i.ips;
+                ips.sort();
+                (i.name, ips)
+            })
+            .collect();
+        theirs.sort();
+        mine.sort();
+        assert_eq!(mine, theirs);
+    }
+
     #[test]
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
@@ -705,6 +766,68 @@ mod tests {
         assert!(!snap.cores.is_empty());
         assert!((snap.cpu_user + snap.cpu_system + snap.cpu_idle - 100.0).abs() < 1.0);
         assert!(!snap.disks.is_empty(), "no volumes");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_parts() {
+        fn t<R>(name: &str, mut f: impl FnMut() -> R) {
+            (0..10).for_each(|_| _ = std::hint::black_box(f()));
+            let t0 = Instant::now();
+            (0..100).for_each(|_| _ = std::hint::black_box(f()));
+            println!("part {name}: {:.3} ms", t0.elapsed().as_secs_f64() * 10.0);
+        }
+        let mut s = Sampler::new(&std::env::temp_dir().join("bw-parts.json"));
+        t("cpu_ticks", mach::cpu_ticks);
+        t("mach memory", || {
+            std::hint::black_box(mach::memory());
+        });
+        t("mem_pressure", || {
+            std::hint::black_box(mem_pressure());
+        });
+        t("sys refresh_memory", || s.sys.refresh_memory());
+        t("ifaces", ifaces);
+        t("disks io", || s.disks.refresh_specifics(true, DiskRefreshKind::nothing().with_io_usage()));
+        t("battery", iokit::battery);
+        t("bluetooth", iokit::bluetooth);
+        t("wifi", crate::wifi::read);
+        let mut r = SensorReader::default();
+        t("sensors detail", || r.read(true));
+        let mut c = Components::new_with_refreshed_list().unwrap();
+        t("components refresh", || c.refresh(false));
+        t("system uptime/load", || (System::uptime(), System::load_average()));
+        let mut g = Gpus::new_with_refreshed_list().unwrap();
+        t("gpu refresh", || g.refresh(false));
+        let w = Want { gpu: false, battery: false, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false };
+        t("tick bare", || s.tick(&w));
+    }
+
+    /// `cargo test -- --ignored --nocapture bench_tick`: per-call time of `tick` for the menu bar
+    /// (no detail) and for the dashboard (detail).
+    #[test]
+    #[ignore]
+    fn bench_tick() {
+        let path = std::env::temp_dir().join(format!("barwatch-bench-{}.json", std::process::id()));
+        let mut s = Sampler::new(&path);
+        let bar =
+            Want { gpu: false, battery: true, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false };
+        let dash = Want {
+            detail: true,
+            ..Want { gpu: false, battery: true, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false }
+        };
+        for (name, want) in [("menu bar", &bar), ("dashboard", &dash)] {
+            (0..40).for_each(|_| drop(s.tick(want)));
+            let mut t: Vec<f64> = (0..300)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    std::hint::black_box(s.tick(want));
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            println!("tick {name}: mean {:.3} ms, median {:.3} ms", t.iter().sum::<f64>() / t.len() as f64, t[t.len() / 2]);
+        }
         let _ = std::fs::remove_file(path);
     }
 
