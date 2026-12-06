@@ -120,10 +120,10 @@ main { flex: 1; min-height: 0; position: relative; }
 /* Never starts fully transparent: if animations are paused (hidden or occluded window) the page is still readable. */
 @keyframes paneIn { from { opacity: .55; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 .card { scroll-margin-top: 4px; }
-.card.flash { animation: flash 1.2s ease-out; }
+.card.flash, .tile.flash { animation: flash 1.2s ease-out; }
 @keyframes flash {
-  from { box-shadow: 0 0 0 0 rgba(10, 132, 255, .55), var(--rim), var(--lift); }
-  to { box-shadow: 0 0 0 14px rgba(10, 132, 255, 0), var(--rim), var(--lift); }
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent), var(--rim), var(--lift); }
+  to { box-shadow: 0 0 0 14px color-mix(in srgb, var(--accent) 0%, transparent), var(--rim), var(--lift); }
 }
 /* the dock: a floating glass capsule */
 .app > .ft { position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 2; display: flex; gap: 2px; padding: 5px; border-radius: 99px; background: var(--bar); box-shadow: var(--rim), var(--lift); }
@@ -140,7 +140,7 @@ html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var
 .ch { display: flex; align-items: center; gap: 8px; margin-bottom: 11px; }
 .ib { width: 22px; height: 22px; display: grid; place-items: center; flex: none; color: var(--accent); font-size: 17px; background: none; box-shadow: none; }
 .ct { font-size: 13.5px; font-weight: 650; letter-spacing: -.006em; }
-.ch .grow, .viewbar .grow, .modrow .grow, .approw .grow, .achip .grow, .applist .approw .grow { flex: 1; min-width: 0; }
+.ch .grow, .viewbar .grow, .modrow .grow, .approw .grow, .achip .grow { flex: 1; min-width: 0; }
 .cv { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .cv.mut { font-weight: 500; }
 .hero { display: grid; grid-template-columns: 96px 1fr; gap: 16px; align-items: center; }
@@ -190,6 +190,7 @@ html[data-m=glass] .app > .ft, html[data-m=frosted] .app > .ft { background: var
 .list .li { display: flex; justify-content: space-between; gap: 12px; }
 .list .li > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list .li > span:last-child { color: var(--fg2); font-variant-numeric: tabular-nums; flex: none; }
+.sub + .list { margin-top: 8px; }
 .vol + .vol { margin-top: 11px; }
 .vol .top { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 12.5px; }
 .chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 650; background: rgba(48, 209, 88, .20); color: #1f8a3d; box-shadow: inset 0 0 0 .5px rgba(48, 209, 88, .30); }
@@ -241,7 +242,7 @@ select, input[type=text], input[type=number], textarea {
 }
 select { border-radius: 99px; padding: 6px 12px; background-color: var(--glass-solid); box-shadow: var(--rim), 0 1px 3px rgba(0, 0, 0, .08); }
 input[type=text], input[type=number] { transition: box-shadow .15s; }
-input[type=text]:focus, input[type=number]:focus, textarea:focus, select:focus { box-shadow: inset 0 1px 2px rgba(0, 0, 0, .09), 0 0 0 3px rgba(10, 132, 255, .42); }
+input[type=text]:focus, input[type=number]:focus, textarea:focus, select:focus { box-shadow: inset 0 1px 2px rgba(0, 0, 0, .09), 0 0 0 3px color-mix(in srgb, var(--accent) 42%, transparent); }
 .pill input[type=text] { flex: 1; min-width: 0; }
 .pill select { flex: 1; }
 input[type=range] { accent-color: var(--accent); flex: 1; }
@@ -316,7 +317,7 @@ body.settings-body { background: var(--bg); }
 .appico.none { background: var(--fill, rgba(127,127,127,.18)); }
 .lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 6px; }
 .lane { min-height: 120px; max-height: 300px; overflow-y: auto; border-radius: 12px; padding: 8px; display: flex; flex-direction: column; gap: 5px; background: rgba(127,127,127,.08); outline: 2px dashed transparent; transition: outline-color .15s, background .15s; }
-.lane.over { outline-color: var(--accent, #0a84ff); background: rgba(10,132,255,.10); }
+.lane.over { outline-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .lane-h { font-weight: 600; font-size: 12.5px; }
 .lane > small { color: var(--fg2); font-size: 11px; margin-bottom: 2px; }
 .achip { display: flex; align-items: center; gap: 7px; padding: 4px 4px 4px 6px; border-radius: 9px; background: var(--glass-solid); box-shadow: var(--rim), 0 1px 2px rgba(0, 0, 0, .06); font-size: 12.5px; cursor: grab; user-select: none; }
@@ -358,7 +359,6 @@ input.find { width: 100%; margin-top: 10px; }
 .tile { display: block; width: 100%; min-width: 0; padding: 12px 14px 11px; border: 0; border-radius: 18px; background: var(--glass); box-shadow: var(--rim), var(--lift); text-align: left; color: inherit; font: inherit; cursor: pointer; transition: transform .12s cubic-bezier(.3, 1.4, .4, 1); }
 .tile:hover { background: var(--lens); }
 .tile:active { transform: scale(.97); }
-.tile.flash { animation: flash 1.2s ease-out; }
 .tiles.compact { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .tiles.compact .tile { padding: 9px 10px 8px; border-radius: 15px; }
 .tiles.compact .tile b { font-size: 20px; }
@@ -375,3 +375,14 @@ input.find { width: 100%; margin-top: 10px; }
 /* ---------- settings: advanced switch ---------- */
 .content:not(.adv-on) .adv { display: none; }
 .advsw { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding: 10px 8px 2px; font-size: 12px; color: var(--fg2); cursor: pointer; }
+/* At the window's minimum height every section and the advanced switch still fit without scrolling. */
+@media (max-height: 560px) {
+  .side { padding-top: 12px; gap: 2px; }
+  .side .brand { padding-bottom: 8px; }
+  .nav { padding-block: 3px; }
+}
+
+/* Motion is decoration here: with Reduce Motion on, state changes land at once. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; }
+}

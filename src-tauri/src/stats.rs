@@ -165,6 +165,7 @@ pub struct Snapshot {
 }
 
 /// What the caller needs this tick. Anything not asked for is not read.
+#[derive(Default)]
 pub struct Want {
     pub gpu: bool,
     pub battery: bool,
@@ -214,6 +215,8 @@ pub struct Sampler {
     temps: Vec<Temp>,
     /// Sensor list, kept between ticks: enumerating it is far dearer than refreshing it.
     comps: Option<Components>,
+    /// Last Wi-Fi reading: about 4 ms each, for a name and signal that change slowly.
+    wifi: Option<Wifi>,
     sensors: SensorReader,
     #[cfg(target_os = "macos")]
     net_apps: crate::netapps::Tracker,
@@ -376,6 +379,7 @@ impl Sampler {
             batt: None,
             temps: vec![],
             comps: None,
+            wifi: None,
             sensors: SensorReader::default(),
             #[cfg(target_os = "macos")]
             net_apps: crate::netapps::Tracker::default(),
@@ -540,12 +544,12 @@ impl Sampler {
         s.battery = self.batt.clone();
         if want.temps || want.detail {
             // About 45 ms (a round trip per sensor to the system's HID service) for values that
-            // change slowly: every 5th tick, every 3rd while the dashboard is open.
+            // change slowly: every 5th tick.
             let fresh = self.comps.is_none();
             if fresh {
                 self.comps = Components::new_with_refreshed_list().ok();
             }
-            let due = fresh || self.n % if want.detail { 3 } else { 5 } == 1;
+            let due = fresh || self.n % 5 == 1;
             if let Some(c) = self.comps.as_mut().filter(|_| due) {
                 if !fresh {
                     c.refresh(false);
@@ -562,8 +566,14 @@ impl Sampler {
         } else {
             self.sensors.close();
         }
-        if want.wifi && !want.detail {
-            s.wifi = crate::wifi::read();
+        if want.wifi || want.detail {
+            // Every 3rd tick, or at once when nothing is cached yet (also while disconnected).
+            if self.wifi.is_none() || self.n % 3 == 1 {
+                self.wifi = crate::wifi::read();
+            }
+            s.wifi = self.wifi.clone();
+        } else {
+            self.wifi = None;
         }
         if want.detail {
             s.uptime = System::uptime().unwrap_or(0);
@@ -573,7 +583,6 @@ impl Sampler {
             s.cores =
                 if self.load.cores.is_empty() { self.sys.cpus().iter().map(|c| c.usage()).collect() } else { self.load.cores.clone() };
             s.disks = self.vols.clone();
-            s.wifi = crate::wifi::read();
             s.ifaces = ifaces();
             if self.n % 5 == 1 {
                 s.bluetooth = iokit::bluetooth();
@@ -756,8 +765,7 @@ mod tests {
     fn sampler_smoke() {
         let path = std::env::temp_dir().join(format!("barwatch-usage-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let want =
-            Want { gpu: false, battery: false, temps: true, wifi: false, detail: true, net_apps: false, sensors: false, disk: false };
+        let want = Want { temps: true, detail: true, ..Want::default() };
         s.tick(&want);
         std::thread::sleep(std::time::Duration::from_millis(250));
         let snap = s.tick(&want);
@@ -799,8 +807,7 @@ mod tests {
         t("system uptime/load", || (System::uptime(), System::load_average()));
         let mut g = Gpus::new_with_refreshed_list().unwrap();
         t("gpu refresh", || g.refresh(false));
-        let w = Want { gpu: false, battery: false, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false };
-        t("tick bare", || s.tick(&w));
+        t("tick bare", || s.tick(&Want::default()));
     }
 
     /// `cargo test -- --ignored --nocapture bench_tick`: per-call time of `tick` for the menu bar
@@ -810,12 +817,8 @@ mod tests {
     fn bench_tick() {
         let path = std::env::temp_dir().join(format!("barwatch-bench-{}.json", std::process::id()));
         let mut s = Sampler::new(&path);
-        let bar =
-            Want { gpu: false, battery: true, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false };
-        let dash = Want {
-            detail: true,
-            ..Want { gpu: false, battery: true, temps: false, wifi: false, detail: false, net_apps: false, sensors: false, disk: false }
-        };
+        let bar = Want { battery: true, ..Want::default() };
+        let dash = Want { battery: true, detail: true, ..Want::default() };
         for (name, want) in [("menu bar", &bar), ("dashboard", &dash)] {
             (0..40).for_each(|_| drop(s.tick(want)));
             let mut t: Vec<f64> = (0..300)

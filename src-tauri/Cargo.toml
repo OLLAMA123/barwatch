@@ -35,10 +35,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-core-wlan = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSWorkspace", "NSApplication", "NSAppearance", "NSImage", "NSRunningApplication", "NSEvent", "NSScreen", "NSBezierPath", "NSBitmapImageRep", "NSColor", "NSColorSpace", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImageRep", "NSStringDrawing", "NSAttributedString", "NSText", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSResponder"] }
 
-[dev-dependencies]
-# Only the widget gallery test writes PNGs.
-png = "0.17"
-
 [features]
 # Set by `tauri build`; embeds the UI instead of expecting a dev server.
 custom-protocol = ["tauri/custom-protocol"]

@@ -24,7 +24,8 @@ pub fn gb(bytes: u64) -> String {
 
 /// Percentage without decimals: `12%`.
 pub fn pct(v: f32) -> String {
-    format!("{:.0}%", if v.is_finite() { v.clamp(0.0, 999.0) } else { 0.0 })
+    // `+ 0.0` turns -0.0 (which clamp lets through) into 0.0, so it never prints "-0%".
+    format!("{:.0}%", if v.is_finite() { v.clamp(0.0, 999.0) + 0.0 } else { 0.0 })
 }
 
 /// Latency in milliseconds: `4.2ms`, `14ms`, `230ms`.
@@ -61,6 +62,7 @@ mod tests {
         assert_eq!(gb(8_589_934_592), "8.0 GB");
         assert_eq!(pct(12.4), "12%");
         assert_eq!(pct(f32::NAN), "0%");
+        assert_eq!(pct(-0.0), "0%");
         assert_eq!(ms(4.24), "4.2ms");
         assert_eq!(ms(230.4), "230ms");
         assert_eq!(ms(9.97), "10ms");
