@@ -4,12 +4,13 @@
 pub fn rate(bps: f64) -> String {
     let mut v = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
     let mut i = 0;
-    while v >= 1024.0 && i < 3 {
+    // Switch units before a value rounds to 4 digits ("1000K"): the network widget reserves 4.
+    while v >= 999.5 && i < 3 {
         v /= 1024.0;
         i += 1;
     }
     let unit = ["B", "K", "M", "G"][i];
-    if i == 0 || v >= 10.0 {
+    if i == 0 || v >= 9.95 {
         format!("{v:.0}{unit}")
     } else {
         format!("{v:.1}{unit}")
@@ -47,6 +48,10 @@ mod tests {
         assert_eq!(rate(1536.0), "1.5K");
         assert_eq!(rate(10.0 * 1024.0 * 1024.0), "10M");
         assert_eq!(rate(3.0 * 1024.0 * 1024.0 * 1024.0), "3.0G");
+        // never five characters: these used to read "1010K" and "10.0K"
+        assert_eq!(rate(1010.0 * 1024.0), "1.0M");
+        assert_eq!(rate(9.97 * 1024.0), "10K");
+        assert_eq!(rate(1000.0), "1.0K");
     }
 
     #[test]

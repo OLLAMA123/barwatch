@@ -72,7 +72,7 @@
     lid_skip: ({ on }) => Object.assign(lid, { skip_next: on }), lid_cancel: () => Object.assign(lid, { pending_left: null }), lid_hook_test: () => "The script finished in 0.2 s.", lid_helper_install: () => Object.assign(lid, { helper: true }), lid_helper_remove: () => Object.assign(lid, { helper: false, armed: false }), menubar_restart: () => "Restarted", update_install: () => "up to date", usage_history: () => ({ days: [["2026-11-24", 3.1e9, 4e8], ["2026-11-25", 5.2e9, 6e8], ["2026-11-26", 1.4e9, 2e8], ["2026-11-27", 8.8e9, 1.2e9], ["2026-11-28", 2.2e9, 3e8], ["2026-11-29", 6.1e9, 9e8]],
       app_days: [["2026-11-28", [["Google Chrome", 1.5e9, 1e8], ["Steam", 4e8, 1e7]]], ["2026-11-29", [["Claude", 2e9, 3e8], ["Google Chrome", 3e9, 2e8]]]] }),
     awake_set: ({ on }) => (awake = on), awake_start: () => (awake = true), awake_lid_set: ({ on, agents }) => { settings.awake[agents ? "agent_lid" : "lid"] = on; return on; }, timer_start: ({ secs }) => { timer = Math.floor(Date.now() / 1000) + secs; return null; }, timer_stop: () => { timer = null; return null; },
-    icon_spacing_set: () => "Saved. Log out and back in to apply.", diagnostics: () => "Top Frame 0.7.0\nmacOS 27.2.1",
+    icon_spacing_set: () => "Saved. Log out and back in to apply.", icon_spacing_get: () => 8, diagnostics: () => "Top Frame 0.7.0\nmacOS 27.2.1",
     autostart_get: () => false, autostart_set: () => null, open_url: () => null, open_settings: () => null, quit: () => null, open_menubar_settings: () => null,
   };
   window.__TAURI__ = { core: { invoke: async (name, a) => { const { cmd, args } = a || {}; return api[cmd || name] ? api[cmd || name](args || {}) : null; } } };

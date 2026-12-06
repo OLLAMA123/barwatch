@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.3
+
+- **Icon spacing is now a one-click choice.** Settings › Menu bar › Icon spacing offers Tight, Compact, Roomy and macOS default, with a preview of the gap. Picking one applies it and refreshes the system's menu bar icons straight away; other apps follow when they restart. It replaces the hidden 1-24 px slider, which always started at 6 px whatever the Mac was set to and needed Apply and then Restart.
+- **Network speeds in the menu bar keep their width.** Rates between 1000 and 1023 KB/s read "1010K", and ones just under 10 read "10.0K": one character more than the item reserves, so the menu bar shifted. They now read "1.0M" and "10K".
+- **Less work after closing the dashboard on the Processes tab.** It kept reading the process table every 2 s while closed and kept ready.
+- **World clocks changed in Settings show up when the dashboard comes back,** instead of after it was fully closed.
+
 ## 0.11.2
 
 - **Double-click on the chevron now reveals every icon.** The menu bar library Top Frame uses reports no double clicks on macOS, so a double click revealed and then hid the icons again. Top Frame now counts the second click itself, within your system's double-click time.

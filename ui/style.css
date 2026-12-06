@@ -353,6 +353,14 @@ input.find { width: 100%; margin-top: 10px; }
 .vseg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 99px; background: var(--well); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .10), inset 0 0 0 .5px var(--edge); }
 .vseg button { border: 0; padding: 4px 13px; border-radius: 99px; background: none; font-size: 12px; font-weight: 600; color: var(--fg2); }
 .vseg button.on { color: var(--fg); background: var(--lens); box-shadow: var(--rim), 0 2px 6px rgba(0, 0, 0, .12); }
+.vseg.busy { opacity: .6; pointer-events: none; }
+.spc { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.spc .vseg { flex: none; }
+/* A slice of the menu bar's right end: the icons sit as far apart as the chosen spacing. */
+.mbprev { --g: 16; flex: 1 1 180px; display: flex; align-items: center; justify-content: flex-end; gap: calc(var(--g) * 1px); height: 30px; padding: 0 14px; border-radius: 9px; background: var(--well); box-shadow: inset 0 0 0 .5px var(--edge); transition: gap .4s cubic-bezier(.16, 1, .3, 1); }
+.mbprev .ic { font-size: 15px; }
+.mbprev b { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .mbprev { transition: none; } }
 .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .tile { display: block; width: 100%; min-width: 0; padding: 12px 14px 11px; border: 0; border-radius: 18px; background: var(--glass); box-shadow: var(--rim), var(--lift); text-align: left; color: inherit; font: inherit; cursor: pointer; transition: transform .12s cubic-bezier(.3, 1.4, .4, 1); }
 .tile:hover { background: var(--lens); }
